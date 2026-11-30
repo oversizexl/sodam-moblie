@@ -11,6 +11,8 @@ import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.DefaultMediaNotificationProvider
@@ -21,6 +23,9 @@ import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import org.sodahub.sodam.ui.RadioProgram
+import org.sodahub.sodam.ui.RadioRepository
+import org.sodahub.sodam.ui.RadioStation
 import uniffi.sodam_ffi.ResolvedTrack
 import uniffi.sodam_ffi.Track
 import java.io.File
@@ -47,6 +52,11 @@ class PlaybackService : MediaSessionService() {
     private var generation = 0
     private var nextToken = 0
 
+    /** 电台直播断网重连与跨档期自动刷新节目名调度器。 */
+    private var radioRetryCount = 0
+    private var radioRetryRunnable: Runnable? = null
+    private var radioProgramTimerRunnable: Runnable? = null
+
     override fun onCreate() {
         super.onCreate()
         // 与参考实现一致：标准 Media3 通知，三键布局（上一首 / 播放暂停 / 下一首），
@@ -66,9 +76,47 @@ class PlaybackService : MediaSessionService() {
             )
         }
         player.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (!PlaybackHub.isRadioActive) return
+                if (!isPlaying) {
+                    // 暂停电台时暂停后台节目单定时轮询，避免后台反复唤醒拉接口。
+                    radioProgramTimerRunnable?.let { mainHandler.removeCallbacks(it) }
+                    radioProgramTimerRunnable = null
+                } else if (PlaybackHub.activeProgram == null && radioProgramTimerRunnable == null) {
+                    PlaybackHub.activeRadio?.let { refreshLiveProgramForStation(it, generation) }
+                }
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_ENDED) {
+                if (playbackState == Player.STATE_READY && PlaybackHub.isRadioActive) {
+                    radioRetryCount = 0
+                    PlaybackHub.radioError = null
+                } else if (playbackState == Player.STATE_ENDED) {
                     onTrackEnded()
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (!PlaybackHub.isRadioActive) return
+                val station = PlaybackHub.activeRadio
+                val isLive = PlaybackHub.activeProgram == null && station != null && station.streamUrl.isNotBlank()
+                if (isLive && radioRetryCount < 2) {
+                    val attempt = ++radioRetryCount
+                    val delayMs = attempt * 1_500L
+                    PlaybackHub.radioError = "网络波动，正在尝试重连… ($attempt/2)"
+                    cancelRadioTimers(keepProgramTimer = true)
+                    val gen = generation
+                    val retryTask = Runnable {
+                        if (gen != generation || !PlaybackHub.isRadioActive || PlaybackHub.activeProgram != null) {
+                            return@Runnable
+                        }
+                        player.prepare()
+                        player.play()
+                    }
+                    radioRetryRunnable = retryTask
+                    mainHandler.postDelayed(retryTask, delayMs)
+                } else {
+                    PlaybackHub.radioError = "流地址暂不可用，可换台或查看节目回听"
                 }
             }
 
@@ -79,6 +127,7 @@ class PlaybackService : MediaSessionService() {
                 ) {
                     return
                 }
+                if (PlaybackHub.isRadioActive) return
                 adoptNext(mediaItem)
             }
         })
@@ -105,12 +154,35 @@ class PlaybackService : MediaSessionService() {
             override fun seekToPreviousMediaItem() = playPrevious()
             override fun seekToNext() = playNext()
             override fun seekToNextMediaItem() = playNext()
+
+            override fun getMediaMetadata(): MediaMetadata {
+                val base = super.getMediaMetadata()
+                val station = PlaybackHub.activeRadio
+                val live = PlaybackHub.liveProgram
+                if (station != null && PlaybackHub.activeProgram == null) {
+                    val liveText = (
+                        live?.name?.takeIf { it.isNotBlank() }
+                            ?: station.subtitle.takeIf { it.isNotBlank() }
+                            ?: station.name
+                        )
+                        .removePrefix("正在直播：")
+                        .removePrefix("正在直播:")
+                        .trim()
+                    return base.buildUpon()
+                        .setTitle(station.name)
+                        .setArtist("正在直播：$liveText")
+                        .build()
+                }
+                return base
+            }
         }
 
         val openApp = PendingIntent.getActivity(
             this,
             OPEN_APP_REQUEST,
-            Intent(this, MainActivity::class.java),
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
@@ -132,6 +204,8 @@ class PlaybackService : MediaSessionService() {
                 .add(SessionCommand(CMD_PREVIOUS, Bundle.EMPTY))
                 .add(SessionCommand(CMD_SET_MODE, Bundle.EMPTY))
                 .add(SessionCommand(CMD_REFRESH_QUALITY, Bundle.EMPTY))
+                .add(SessionCommand(CMD_PLAY_RADIO, Bundle.EMPTY))
+                .add(SessionCommand(CMD_PLAY_RADIO_PROGRAM, Bundle.EMPTY))
                 .build()
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(commands)
@@ -157,6 +231,20 @@ class PlaybackService : MediaSessionService() {
                     if (mode != null) applyMode(mode)
                 }
                 CMD_REFRESH_QUALITY -> refreshQuality()
+                CMD_PLAY_RADIO -> {
+                    val index = args.getInt(ARG_INDEX, -1)
+                    if (index >= 0) playRadioAt(index)
+                }
+                CMD_PLAY_RADIO_PROGRAM -> {
+                    val programId = args.getString(ARG_PROGRAM_ID).orEmpty()
+                    val streamUrl = args.getString(ARG_STREAM_URL).orEmpty()
+                    val title = args.getString(ARG_TITLE).orEmpty()
+                    val subtitle = args.getString(ARG_SUBTITLE).orEmpty()
+                    val coverUrl = args.getString(ARG_COVER_URL).orEmpty()
+                    if (streamUrl.isNotBlank()) {
+                        playRadioProgram(programId, title, subtitle, streamUrl, coverUrl)
+                    }
+                }
                 else -> return Futures.immediateFuture(
                     SessionResult(SessionError.ERROR_NOT_SUPPORTED),
                 )
@@ -169,6 +257,10 @@ class PlaybackService : MediaSessionService() {
         if (PlaybackHub.loading) return
         val track = PlaybackHub.queue.getOrNull(index) ?: return
         val client = PlaybackHub.client ?: return
+        // 若正在播电台，立即切回音乐会话并清空电台状态及后台重连/档期定时器。
+        cancelRadioTimers()
+        radioRetryCount = 0
+        PlaybackHub.clearRadioSession()
         // 先置加载态：旧歌继续播、旧信息继续显示，等解析完成才切换。
         PlaybackHub.loading = true
         PlaybackHub.preview = false
@@ -264,6 +356,11 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun playNext() {
+        if (PlaybackHub.isRadioActive) {
+            val next = PlaybackHub.nextRadioIndex(PlaybackHub.radioIndex) ?: return
+            playRadioAt(next)
+            return
+        }
         if (PlaybackHub.loading) return
         // 下一首已经预解析在播放列表里：直接过渡，不再走下载。
         if (player.hasNextMediaItem()) {
@@ -278,6 +375,11 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun playPrevious() {
+        if (PlaybackHub.isRadioActive) {
+            val prev = PlaybackHub.previousRadioIndex(PlaybackHub.radioIndex) ?: return
+            playRadioAt(prev)
+            return
+        }
         if (PlaybackHub.loading) return
         // 上一首就是切歌。以前这里有个「播放超过 3 秒先回到开头」的分支，
         // 结果无论点几次都只回到本曲开头，永远切不到上一首。
@@ -286,6 +388,15 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun onTrackEnded() {
+        if (PlaybackHub.isRadioActive) {
+            // 回听节目播完后自动切回该电台实时直播；直播流意外结束时尝试暂停等待或重连。
+            val station = PlaybackHub.activeRadio
+            if (PlaybackHub.activeProgram != null && station != null && station.streamUrl.isNotBlank()) {
+                PlaybackHub.activeProgram = null
+                playRadioAt(PlaybackHub.radioIndex)
+            }
+            return
+        }
         if (PlaybackHub.loading) return
         if (PlaybackHub.mode == PlaybackMode.SingleLoop) {
             player.seekTo(0)
@@ -298,6 +409,173 @@ class PlaybackService : MediaSessionService() {
             shuffle = PlaybackHub.mode == PlaybackMode.Shuffle,
         ) ?: return
         playAt(next)
+    }
+
+    private fun cancelRadioTimers(keepProgramTimer: Boolean = false) {
+        radioRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        radioRetryRunnable = null
+        if (!keepProgramTimer) {
+            radioProgramTimerRunnable?.let { mainHandler.removeCallbacks(it) }
+            radioProgramTimerRunnable = null
+        }
+    }
+
+    private fun refreshLiveProgramForStation(station: RadioStation, expectedGen: Int) {
+        Thread {
+            val liveProg = RadioRepository.fetchCurrentLiveProgramBlocking(station)
+            mainHandler.post {
+                if (expectedGen != generation || PlaybackHub.activeRadio?.id != station.id) return@post
+                PlaybackHub.liveProgram = liveProg
+                if (liveProg != null && PlaybackHub.activeProgram == null) {
+                    val cleanLiveName = liveProg.name
+                        .removePrefix("正在直播：")
+                        .removePrefix("正在直播:")
+                        .trim()
+                    val currentItem = player.currentMediaItem
+                    if (currentItem != null && currentItem.mediaId == "radio_${station.id}") {
+                        // 原位替换同 URI 的 MediaItem 元数据：ExoPlayer 热更新不重缓冲，且能真正触发通知栏/锁屏刷新。
+                        val updatedItem = mediaItemForRadio(
+                            id = currentItem.mediaId,
+                            streamUrl = station.streamUrl,
+                            title = station.name,
+                            subtitle = "正在直播：$cleanLiveName",
+                            coverUrl = station.coverUrl,
+                        )
+                        val idx = player.currentMediaItemIndex
+                        if (idx in 0 until player.mediaItemCount) {
+                            player.replaceMediaItem(idx, updatedItem)
+                        }
+                    }
+                }
+                // 到达当前节目结束时间（或默认 60 秒后）自动检查切换下一档节目名
+                radioProgramTimerRunnable?.let { mainHandler.removeCallbacks(it) }
+                val nowMs = System.currentTimeMillis()
+                val nextCheckDelayMs = if (liveProg != null && liveProg.endTimeMs > nowMs) {
+                    (liveProg.endTimeMs - nowMs + 1_500L).coerceIn(5_000L, 60 * 60_000L)
+                } else {
+                    60_000L
+                }
+                val task = Runnable {
+                    if (expectedGen == generation && PlaybackHub.activeRadio?.id == station.id && PlaybackHub.activeProgram == null) {
+                        refreshLiveProgramForStation(station, expectedGen)
+                    }
+                }
+                radioProgramTimerRunnable = task
+                mainHandler.postDelayed(task, nextCheckDelayMs)
+            }
+        }.apply { name = "sodam-radio-program" }.start()
+    }
+
+    private fun playRadioAt(index: Int) {
+        val station = PlaybackHub.radioQueue.getOrNull(index) ?: return
+        // 作废所有在途汽水歌曲预取与旧电台定时器。
+        cancelRadioTimers()
+        radioRetryCount = 0
+        generation++
+        nextToken++
+        nextQueueIndex = null
+        nextResolved = null
+        PlaybackHub.loading = false
+        PlaybackHub.preview = false
+
+        PlaybackHub.radioIndex = index
+        PlaybackHub.activeRadio = station
+        PlaybackHub.activeProgram = null
+        PlaybackHub.liveProgram = null
+        PlaybackHub.radioError = null
+        RadioRepository.recordLastPlayed(station)
+
+        if (station.streamUrl.isBlank()) {
+            player.pause()
+            PlaybackHub.radioError = "该频道暂无实时直播，请在节目单中选择回听"
+            return
+        }
+
+        val liveHint = (station.subtitle.takeIf { it.isNotBlank() } ?: station.name)
+            .removePrefix("正在直播：")
+            .removePrefix("正在直播:")
+            .trim()
+        val item = mediaItemForRadio(
+            id = "radio_${station.id}",
+            streamUrl = station.streamUrl,
+            title = station.name,
+            subtitle = "正在直播：$liveHint",
+            coverUrl = station.coverUrl,
+        )
+        player.repeatMode = Player.REPEAT_MODE_OFF
+        player.setMediaItems(listOf(item), 0, 0L)
+        player.prepare()
+        player.play()
+
+        // 异步同步当前正在直播的具体节目名，并在档期结束跨整点时自动刷新。
+        refreshLiveProgramForStation(station, generation)
+    }
+
+    private fun playRadioProgram(
+        programId: String,
+        title: String,
+        subtitle: String,
+        streamUrl: String,
+        coverUrl: String,
+    ) {
+        val station = PlaybackHub.activeRadio ?: return
+        cancelRadioTimers()
+        radioRetryCount = 0
+        generation++
+        nextToken++
+        nextQueueIndex = null
+        nextResolved = null
+        PlaybackHub.loading = false
+        PlaybackHub.radioError = null
+        PlaybackHub.activeProgram = RadioProgram(
+            id = programId,
+            name = title,
+            startTimeMs = 0L,
+            endTimeMs = 0L,
+            startLabel = "",
+            endLabel = "",
+            replayUrl = streamUrl,
+            coverUrl = coverUrl,
+        )
+
+        val item = mediaItemForRadio(
+            id = "radio_prog_${station.id}_$programId",
+            streamUrl = streamUrl,
+            title = title,
+            subtitle = subtitle.ifBlank { "${station.name} · 回听" },
+            coverUrl = coverUrl.ifBlank { station.coverUrl },
+        )
+        player.repeatMode = Player.REPEAT_MODE_OFF
+        player.setMediaItems(listOf(item), 0, 0L)
+        player.prepare()
+        player.play()
+    }
+
+    private fun mediaItemForRadio(
+        id: String,
+        streamUrl: String,
+        title: String,
+        subtitle: String,
+        coverUrl: String,
+    ): MediaItem {
+        val artwork = coverUrl.takeIf { it.isNotBlank() }?.let(Uri::parse)
+        val builder = MediaItem.Builder()
+            .setMediaId(id)
+            .setUri(Uri.parse(streamUrl))
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(title)
+                    .setArtist(subtitle)
+                    .setAlbumTitle("全国广播电台")
+                    .setArtworkUri(artwork)
+                    .setIsBrowsable(false)
+                    .setIsPlayable(true)
+                    .build(),
+            )
+        if (streamUrl.contains(".m3u8", ignoreCase = true)) {
+            builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+        return builder.build()
     }
 
     /** 切换播放模式：单曲循环交给播放器自身 repeat，并清掉已排队的下一首。 */
@@ -392,10 +670,23 @@ class PlaybackService : MediaSessionService() {
             .build()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val p = mediaSession?.player
+        if (p == null || !p.playWhenReady || p.playbackState == Player.STATE_IDLE || p.playbackState == Player.STATE_ENDED) {
+            cancelRadioTimers()
+            p?.stop()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
         mediaSession
 
     override fun onDestroy() {
+        cancelRadioTimers()
         mediaSession?.run {
             player.release()
             release()

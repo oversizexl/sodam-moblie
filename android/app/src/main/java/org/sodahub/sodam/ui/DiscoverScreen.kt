@@ -115,6 +115,10 @@ internal fun DiscoverScreen(
     sessionReady: Boolean = true,
     bottomInset: Dp = 96.dp,
     onPlay: (queue: List<Track>, index: Int, recommendRequest: Pair<Long, String>?) -> Unit,
+    activeRadioId: String? = null,
+    radioIsPlaying: Boolean = false,
+    onPlayRadio: (RadioStation, List<RadioStation>) -> Unit = { _, _ -> },
+    onOpenRadio: () -> Unit = {},
     needsLogin: Boolean,
     onOpenLogin: () -> Unit,
 ) {
@@ -146,6 +150,33 @@ internal fun DiscoverScreen(
                     modifier = Modifier.padding(top = 20.dp),
                 ) {
                     Text("立即登录", modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                        .border(
+                            0.8.dp,
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                            RoundedCornerShape(18.dp),
+                        )
+                        .bounceClick(scaleDown = 0.95f, onClick = onOpenRadio)
+                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_radio),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        text = "先听全国 FM 电台",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
                 }
             }
         }
@@ -455,6 +486,7 @@ internal fun DiscoverScreen(
                                             scope.launch {
                                                 LikedTracks.reload()
                                                 TrackDownloader.reconcileLocalFiles()
+                                                RadioRepository.loadDiscoveryFeatured(force = true)
                                             }
                                         }
                                     },
@@ -496,6 +528,16 @@ internal fun DiscoverScreen(
                                 onClick = { state.page = DiscoverPage.LocalDownloads },
                             )
                             Spacer(Modifier.height(20.dp))
+                        }
+
+                        // 1.5 全国广播电台 · FM 横向发现区（方案 2：无收藏默认展示央广/热门精选，有收藏置前展示）
+                        item(key = "radio-discover-section") {
+                            RadioDiscoverSection(
+                                activeRadioId = activeRadioId,
+                                isPlaying = radioIsPlaying,
+                                onPlayStation = onPlayRadio,
+                                onOpenAllRadio = onOpenRadio,
+                            )
                         }
 
                         // 2. 推荐歌单两行整体横向滑动网格（GridCells.Fixed(2)）

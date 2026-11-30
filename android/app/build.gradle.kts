@@ -91,8 +91,9 @@ dependencies {
     // @aar 变体携带各 ABI 的 libjna.so —— UniFFI 生成的 Kotlin 绑定依赖它。
     implementation("net.java.dev.jna:jna:5.19.1@aar")
 
-    // 播放本地解密文件；media3-session 负责后台播放与通知栏/锁屏控制。
+    // 播放本地解密文件及网络电台 HLS(.m3u8) 直播流；media3-session 负责后台播放与通知栏/锁屏控制。
     implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.11.1")
     implementation("androidx.media3:media3-session:1.11.1")
 
     // 封面加载。Coil 2 自带 OkHttp 网络层，且不会把 Compose 拉到 1.12（AGP 8.13 不支持）。

@@ -84,17 +84,21 @@ internal object TrackDownloader {
     var eventSeq by mutableLongStateOf(0L)
         private set
 
-    fun init(context: Context, sodaClient: SodaClient?, downloadDirFile: String) {
+    suspend fun init(context: Context, sodaClient: SodaClient?, downloadDirFile: String) {
         val appCtx = context.applicationContext
+        val needLoad = recordsFile == null
         appContext = appCtx
         client = sodaClient
         dirConfigFile = downloadDirFile
-        customDirUri = readDownloadDir(downloadDirFile)
-
         val historyPath = File(appCtx.filesDir, "downloaded_tracks.json").absolutePath
         recordsFile = historyPath
-        val loaded = readDownloadedRecords(historyPath)
-        applyRecords(loaded)
+        val (savedDir, loaded) = withContext(Dispatchers.IO) {
+            readDownloadDir(downloadDirFile) to if (needLoad) readDownloadedRecords(historyPath) else null
+        }
+        customDirUri = savedDir
+        if (loaded != null) {
+            applyRecords(loaded)
+        }
         scope.launch { reconcileLocalFiles() }
     }
 

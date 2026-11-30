@@ -102,6 +102,12 @@ import org.sodahub.sodam.ui.LikedTracks
 import org.sodahub.sodam.ui.LoginScreen
 import org.sodahub.sodam.ui.PlayerBar
 import org.sodahub.sodam.ui.PlayerHomeScreen
+import org.sodahub.sodam.ui.RadioPlayerBar
+import org.sodahub.sodam.ui.RadioPlayerScreen
+import org.sodahub.sodam.ui.RadioProgram
+import org.sodahub.sodam.ui.RadioRepository
+import org.sodahub.sodam.ui.RadioScreen
+import org.sodahub.sodam.ui.RadioStation
 import org.sodahub.sodam.ui.SearchScreen
 import org.sodahub.sodam.ui.SettingsScreen
 import org.sodahub.sodam.ui.SodamTheme
@@ -169,6 +175,8 @@ private sealed interface RootPage {
     data object Login : RootPage
     data object Theme : RootPage
     data object About : RootPage
+    data object Radio : RootPage
+    data class RadioPlayer(val fromRadioList: Boolean = false) : RootPage
     data object Search : RootPage
     data class TrackAlbumLookup(val track: Track) : RootPage
     data class TrackArtistLookup(val track: Track) : RootPage
@@ -237,6 +245,10 @@ fun SodamApp(
         val qualities by PlaybackHub.qualitiesFlow.collectAsState()
         val currentPreview by PlaybackHub.previewFlow.collectAsState()
         val loading by PlaybackHub.loadingFlow.collectAsState()
+        val activeRadio by PlaybackHub.activeRadioFlow.collectAsState()
+        val activeProgram by PlaybackHub.activeProgramFlow.collectAsState()
+        val liveProgram by PlaybackHub.liveProgramFlow.collectAsState()
+        val radioError by PlaybackHub.radioErrorFlow.collectAsState()
         var homeStatus by remember { mutableStateOf("") }
         var homeRefreshing by remember { mutableStateOf(false) }
         var autoPlayPending by remember { mutableStateOf(false) }
@@ -275,7 +287,9 @@ fun SodamApp(
             CachedAudio.init(cacheDir)
             val snapshot = withContext(Dispatchers.IO) { readHomeQueue(homeQueueFile) }
             if (snapshot.isEmpty()) return false
-            CachedAudio.refresh()
+            if (CachedAudio.cachedIds.isEmpty()) {
+                CachedAudio.refresh()
+            }
             val cached = CachedAudio.cachedIds
             if (cached.isEmpty()) return false
             // 优先播“最近缓存”的一首：按音频文件最近落盘时间取最大者，每次只起播 1 首。
@@ -318,9 +332,10 @@ fun SodamApp(
                 // 如果后台服务仍在同一进程内持有活跃队列与播放下标（例如系统配置变动导致 Activity 重建），
                 // 直接沿用原有客户端与队列，绝不重置队列或打断正在播放的歌曲。
                 val existingClient = PlaybackHub.client
-                val hasActiveHub = existingClient != null &&
-                    PlaybackHub.queue.isNotEmpty() &&
-                    PlaybackHub.index in PlaybackHub.queue.indices
+                val hasActiveHub = existingClient != null && (
+                    PlaybackHub.isRadioActive ||
+                        (PlaybackHub.queue.isNotEmpty() && PlaybackHub.index in PlaybackHub.queue.indices)
+                    )
                 val created = existingClient ?: withContext(Dispatchers.IO) {
                     SodaClient(deviceFile, cacheDir)
                 }
@@ -331,6 +346,7 @@ fun SodamApp(
                 // 「喜欢」写服务端：拿到 client 后挂上；登录校验后再异步拉一次已喜欢曲目。
                 LikedTracks.attach(created)
                 TrackDownloader.init(context, created, downloadDirFile)
+                RadioRepository.init(context)
                 if (hasActiveHub) {
                     bootstrapActive = false
                     autoPlayPending = false
@@ -344,7 +360,7 @@ fun SodamApp(
                 }
                 client = created
                 // 登录态校验放后台：只回填账号信息，不再阻塞首屏与起播。
-                val saved = readCookie(cookieFile)
+                val saved = withContext(Dispatchers.IO) { readCookie(cookieFile) }
                 hasSession = saved != null
                 if (saved != null) {
                     try {
@@ -474,6 +490,53 @@ fun SodamApp(
             )
         }
 
+        fun playRadioLiveByIndex(index: Int) {
+            val ctl = controller
+            val station = PlaybackHub.radioQueue.getOrNull(index) ?: return
+            if (ctl == null) {
+                homeStatus = "播放器还在连接，请稍后再点"
+                return
+            }
+            if (station.streamUrl.isBlank()) {
+                PlaybackHub.radioIndex = index
+                PlaybackHub.activeRadio = station
+                PlaybackHub.activeProgram = null
+                PlaybackHub.liveProgram = null
+                PlaybackHub.radioError = "该频道暂无实时直播，请在节目单中选择回听"
+                page = RootPage.RadioPlayer(fromRadioList = (page == RootPage.Radio))
+                return
+            }
+            ctl.sendCustomCommand(
+                SessionCommand(CMD_PLAY_RADIO, Bundle.EMPTY),
+                Bundle().apply { putInt(ARG_INDEX, index) },
+            )
+        }
+
+        fun playRadioStation(station: RadioStation, list: List<RadioStation>) {
+            val effectiveQueue = list.ifEmpty { listOf(station) }
+            val targetIdx = effectiveQueue.indexOfFirst { it.id == station.id }.let {
+                if (it >= 0) it else 0
+            }
+            PlaybackHub.radioQueue = effectiveQueue
+            playRadioLiveByIndex(targetIdx)
+        }
+
+        fun playRadioProgramItem(program: RadioProgram) {
+            val ctl = controller ?: return
+            if (program.replayUrl.isBlank()) return
+            val stationName = activeRadio?.name ?: "广播电台"
+            ctl.sendCustomCommand(
+                SessionCommand(CMD_PLAY_RADIO_PROGRAM, Bundle.EMPTY),
+                Bundle().apply {
+                    putString(ARG_PROGRAM_ID, program.id)
+                    putString(ARG_STREAM_URL, program.replayUrl)
+                    putString(ARG_TITLE, program.name)
+                    putString(ARG_SUBTITLE, "$stationName · 回听")
+                    putString(ARG_COVER_URL, program.coverUrl)
+                },
+            )
+        }
+
         /** 首页滑到队列末尾时预拉下一批：只扩充队列，不打断当前播放。 */
         fun loadMoreQueue(active: SodaClient) {
             val request = PlaybackHub.recommendRequest ?: return
@@ -557,7 +620,9 @@ fun SodamApp(
                         currentSceneName = text
                         savedScene = SavedScene(sceneModeId, subQueueType, text)
                         writeSavedScene(sceneFile, sceneModeId, subQueueType, text)
-                        if (!keepBootstrap || PlaybackHub.index < 0) autoPlayPending = true
+                        if (!PlaybackHub.isRadioActive && (!keepBootstrap || PlaybackHub.index < 0)) {
+                            autoPlayPending = true
+                        }
                         bootstrapActive = false
                         // 场景歌曲同样先异步预取前几首。
                         val upcoming = fresh.take(3).map { it.id }
@@ -619,7 +684,9 @@ fun SodamApp(
                         currentSceneName = null
                         savedScene = null
                         clearSavedScene(sceneFile)
-                        if (PlaybackHub.index < 0) autoPlayPending = true
+                        if (!PlaybackHub.isRadioActive && PlaybackHub.index < 0) {
+                            autoPlayPending = true
+                        }
                         bootstrapActive = false
                         // 推荐一到就异步预取前几首：滑过去时直接命中缓存，不必现下载等十几秒。
                         val upcoming = fresh.take(3).map { it.id }
@@ -636,11 +703,13 @@ fun SodamApp(
             }
         }
 
-        // 队列就绪且控制器连上后，自动从第一首开始播放。
+        // 队列就绪且控制器连上后，自动从第一首开始播放（后台电台活跃时不打断）。
         LaunchedEffect(autoPlayPending, controller, hubQueue.size) {
             if (autoPlayPending && controller != null && hubQueue.isNotEmpty()) {
                 autoPlayPending = false
-                playIndex(0)
+                if (!PlaybackHub.isRadioActive) {
+                    playIndex(0)
+                }
             }
         }
 
@@ -762,9 +831,15 @@ fun SodamApp(
             return@SodamTheme
         }
 
-        when (val currentPage = page) {
-            RootPage.Login -> {
-                LoginScreen(
+        val isRadioActive = activeRadio != null
+        val musicIsPlaying = isPlaying && !isRadioActive
+        val radioIsPlaying = isPlaying && isRadioActive
+        val zeroPositionState = remember { mutableLongStateOf(0L) }
+        val zeroDurationState = remember { mutableLongStateOf(0L) }
+
+        Box(Modifier.fillMaxSize()) {
+            when (val currentPage = page) {
+                RootPage.Login -> LoginScreen(
                     client = active,
                     cookieFile = cookieFile,
                     onLoggedIn = { info ->
@@ -783,11 +858,8 @@ fun SodamApp(
                     },
                     onBack = { page = RootPage.Main },
                 )
-                return@SodamTheme
-            }
 
-            RootPage.Theme -> {
-                ThemeScreen(
+                RootPage.Theme -> ThemeScreen(
                     themeMode = themeMode,
                     themeColorHex = themeColor,
                     paletteStyle = paletteStyle,
@@ -810,11 +882,8 @@ fun SodamApp(
                     },
                     onBack = { page = RootPage.Main },
                 )
-                return@SodamTheme
-            }
 
-            RootPage.About -> {
-                AboutScreen(
+                RootPage.About -> AboutScreen(
                     appVersion = appVersion,
                     updateProxy = updateProxy,
                     onUpdateProxyChange = { next ->
@@ -823,11 +892,101 @@ fun SodamApp(
                     },
                     onBack = { page = RootPage.Main },
                 )
-                return@SodamTheme
-            }
 
-            RootPage.Search -> {
-                SearchScreen(
+                RootPage.Radio -> RadioScreen(
+                    activeRadio = activeRadio,
+                    activeProgram = activeProgram,
+                    liveProgram = liveProgram,
+                    radioIsPlaying = radioIsPlaying,
+                    positionMs = positionState,
+                    durationMs = durationState,
+                    playButtonStyle = playButtonStyle,
+                    onPlayStation = { station, list -> playRadioStation(station, list) },
+                    onTogglePlayback = {
+                        val activeStation = activeRadio
+                        if (activeStation != null && activeStation.streamUrl.isBlank() && activeProgram == null) {
+                            page = RootPage.RadioPlayer(fromRadioList = true)
+                        } else {
+                            togglePlayback()
+                        }
+                    },
+                    onPrevious = {
+                        controller?.sendCustomCommand(
+                            SessionCommand(CMD_PREVIOUS, Bundle.EMPTY),
+                            Bundle.EMPTY,
+                        )
+                    },
+                    onNext = {
+                        controller?.sendCustomCommand(
+                            SessionCommand(CMD_NEXT, Bundle.EMPTY),
+                            Bundle.EMPTY,
+                        )
+                    },
+                    onOpenPlayer = { page = RootPage.RadioPlayer(fromRadioList = true) },
+                    onBack = { page = RootPage.Main },
+                )
+
+                is RootPage.RadioPlayer -> {
+                    val station = activeRadio
+                    if (station == null) {
+                        LaunchedEffect(Unit) {
+                            page = if (currentPage.fromRadioList) RootPage.Radio else RootPage.Main
+                        }
+                    } else {
+                        RadioPlayerScreen(
+                            station = station,
+                            program = activeProgram,
+                            liveProgram = liveProgram,
+                            isPlaying = radioIsPlaying,
+                            positionMs = positionState,
+                            durationMs = durationState,
+                            backdropAlpha = backdropAlpha,
+                            playButtonStyle = playButtonStyle,
+                            sleepRemainingMs = sleepRemainingMs,
+                            radioError = radioError,
+                            onTogglePlayback = { togglePlayback() },
+                            onPrevious = {
+                                controller?.sendCustomCommand(
+                                    SessionCommand(CMD_PREVIOUS, Bundle.EMPTY),
+                                    Bundle.EMPTY,
+                                )
+                            },
+                            onNext = {
+                                controller?.sendCustomCommand(
+                                    SessionCommand(CMD_NEXT, Bundle.EMPTY),
+                                    Bundle.EMPTY,
+                                )
+                            },
+                            onSeek = { ms ->
+                                if (activeProgram != null) {
+                                    controller?.seekTo(ms)
+                                    positionState.longValue = ms
+                                }
+                            },
+                            onBackToLive = {
+                                val idx = PlaybackHub.radioIndex
+                                if (idx >= 0) {
+                                    playRadioLiveByIndex(idx)
+                                }
+                            },
+                            onPlayProgram = { prog -> playRadioProgramItem(prog) },
+                            onStartSleepTimer = { minutes ->
+                                val total = minutes.coerceAtLeast(1) * 60_000L
+                                sleepRemainingMs = total
+                                sleepDeadline = SystemClock.elapsedRealtime() + total
+                            },
+                            onCancelSleepTimer = {
+                                sleepDeadline = null
+                                sleepRemainingMs = 0L
+                            },
+                            onBack = {
+                                page = if (currentPage.fromRadioList) RootPage.Radio else RootPage.Main
+                            },
+                        )
+                    }
+                }
+
+                RootPage.Search -> SearchScreen(
                     client = active,
                     scope = scope,
                     onBack = { page = RootPage.Main },
@@ -838,11 +997,8 @@ fun SodamApp(
                         tab = RootTab.Home
                     },
                 )
-                return@SodamTheme
-            }
 
-            is RootPage.TrackAlbumLookup -> {
-                TrackLinkDetailScreen(
+                is RootPage.TrackAlbumLookup -> TrackLinkDetailScreen(
                     client = active,
                     track = currentPage.track,
                     lookupAlbum = true,
@@ -853,11 +1009,8 @@ fun SodamApp(
                         tab = RootTab.Home
                     },
                 )
-                return@SodamTheme
-            }
 
-            is RootPage.TrackArtistLookup -> {
-                TrackLinkDetailScreen(
+                is RootPage.TrackArtistLookup -> TrackLinkDetailScreen(
                     client = active,
                     track = currentPage.track,
                     lookupAlbum = false,
@@ -868,210 +1021,253 @@ fun SodamApp(
                         tab = RootTab.Home
                     },
                 )
-                return@SodamTheme
-            }
 
-            RootPage.Main -> Unit
-        }
+                RootPage.Main -> {
+                    // 非首页 Tab 上按返回：先回首页，再按一次才退出 App。
+                    BackHandler(enabled = tab != RootTab.Home) { tab = RootTab.Home }
 
-        // 非首页 Tab 上按返回：先回首页，再按一次才退出 App。
-        BackHandler(enabled = tab != RootTab.Home) { tab = RootTab.Home }
+                    val isCleanMode = uiStyle == UI_STYLE_CLEAN
+                    val navBarInsetsBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                    val miniRadio = if (tab != RootTab.Home) activeRadio else null
+                    val miniTrack = if (tab != RootTab.Home && miniRadio == null) currentTrack else null
+                    val hasMiniPlayer = miniRadio != null || miniTrack != null
+                    val homeBottomInset = (if (isCleanMode) 76.dp else 82.dp) + navBarInsetsBottom
+                    val subPageBottomInset = (if (hasMiniPlayer) 156.dp else 88.dp) + navBarInsetsBottom
 
-        val isCleanMode = uiStyle == UI_STYLE_CLEAN
-        val navBarInsetsBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-        val miniTrack = if (tab != RootTab.Home) currentTrack else null
-        val hasMiniPlayer = miniTrack != null
-        val homeBottomInset = (if (isCleanMode) 76.dp else 82.dp) + navBarInsetsBottom
-        val subPageBottomInset = (if (hasMiniPlayer) 156.dp else 88.dp) + navBarInsetsBottom
+                    Box(Modifier.fillMaxSize()) {
+                        Crossfade(
+                            targetState = tab,
+                            animationSpec = tween(durationMillis = 180),
+                            label = "root_tab_crossfade",
+                            modifier = Modifier.fillMaxSize(),
+                        ) { activeTab ->
+                            when (activeTab) {
+                                RootTab.Home -> PlayerHomeScreen(
+                                    client = active,
+                                    queue = hubQueue,
+                                    currentIndex = currentIndex,
+                                    currentTrackId = currentTrack?.id,
+                                    isPlaying = musicIsPlaying,
+                                    positionMs = if (isRadioActive) zeroPositionState else positionState,
+                                    durationMs = if (isRadioActive) zeroDurationState else durationState,
+                                    qualities = qualities,
+                                    preview = currentPreview,
+                                    playMode = playMode,
+                                    loading = loading,
+                                    refreshing = homeRefreshing,
+                                    status = homeStatus,
+                                    sleepRemainingMs = sleepRemainingMs,
+                                    scenes = scenes,
+                                    scenesLoading = scenesLoading,
+                                    currentSceneName = currentSceneName,
+                                    backdropAlpha = backdropAlpha,
+                                    hapticLevel = hapticLevel,
+                                    playButtonStyle = playButtonStyle,
+                                    bottomInset = homeBottomInset,
+                                    onLoadScenes = { loadScenes() },
+                                    onSelectScene = { scene -> selectScene(scene) },
+                                    onSelectRecommendMode = { refreshHome(active) },
+                                    onToggle = {
+                                        // 方式一状态隔离：若当前在播电台，点击首页播放按钮才主动让音乐接管播放器。
+                                        if (isRadioActive) {
+                                            if (hubQueue.isNotEmpty()) {
+                                                playIndex(currentIndex.coerceIn(0, hubQueue.lastIndex))
+                                            } else {
+                                                refreshHome(active)
+                                            }
+                                        } else {
+                                            togglePlayback()
+                                        }
+                                    },
+                                    onSeek = { ms ->
+                                        if (!isRadioActive) {
+                                            controller?.seekTo(ms)
+                                            positionState.longValue = ms
+                                        }
+                                    },
+                                    onSelectIndex = { index -> playIndex(index) },
+                                    onSelectMode = { mode ->
+                                        playMode = mode
+                                        writePlayMode(playModeFile, mode)
+                                        controller?.sendCustomCommand(
+                                            SessionCommand(CMD_SET_MODE, Bundle.EMPTY),
+                                            Bundle().apply { putString(ARG_MODE, mode.name) },
+                                        )
+                                    },
+                                    onLoadMore = { loadMoreQueue(active) },
+                                    onRefresh = { refreshHome(active) },
+                                    onOpenSearch = { page = RootPage.Search },
+                                    onOpenAlbumForTrack = { t -> page = RootPage.TrackAlbumLookup(t) },
+                                    onOpenArtistForTrack = { t -> page = RootPage.TrackArtistLookup(t) },
+                                    onOpenSettings = { tab = RootTab.Settings },
+                                    onStartSleepTimer = { minutes ->
+                                        val total = minutes.coerceAtLeast(1) * 60_000L
+                                        sleepRemainingMs = total
+                                        sleepDeadline = SystemClock.elapsedRealtime() + total
+                                    },
+                                    onCancelSleepTimer = {
+                                        sleepDeadline = null
+                                        sleepRemainingMs = 0L
+                                    },
+                                    needsLogin = !hasSession,
+                                    onOpenLogin = { page = RootPage.Login },
+                                    activeRadioName = activeRadio?.name,
+                                    onOpenRadioControl = { page = RootPage.RadioPlayer(fromRadioList = false) },
+                                )
 
-        Box(Modifier.fillMaxSize()) {
-            Crossfade(
-                targetState = tab,
-                animationSpec = tween(durationMillis = 180),
-                label = "root_tab_crossfade",
-                modifier = Modifier.fillMaxSize(),
-            ) { activeTab ->
-                when (activeTab) {
-                    RootTab.Home -> PlayerHomeScreen(
-                        client = active,
-                        queue = hubQueue,
-                        currentIndex = currentIndex,
-                        currentTrackId = currentTrack?.id,
-                        isPlaying = isPlaying,
-                        positionMs = positionState,
-                        durationMs = durationState,
-                        qualities = qualities,
-                        preview = currentPreview,
-                        playMode = playMode,
-                        loading = loading,
-                        refreshing = homeRefreshing,
-                        status = homeStatus,
-                        sleepRemainingMs = sleepRemainingMs,
-                        scenes = scenes,
-                        scenesLoading = scenesLoading,
-                        currentSceneName = currentSceneName,
-                        backdropAlpha = backdropAlpha,
-                        hapticLevel = hapticLevel,
-                        playButtonStyle = playButtonStyle,
-                        bottomInset = homeBottomInset,
-                        onLoadScenes = { loadScenes() },
-                        onSelectScene = { scene -> selectScene(scene) },
-                        onSelectRecommendMode = { refreshHome(active) },
-                        onToggle = { togglePlayback() },
-                        onSeek = { ms ->
-                            controller?.seekTo(ms)
-                            positionState.longValue = ms
-                        },
-                        onSelectIndex = { index -> playIndex(index) },
-                        onSelectMode = { mode ->
-                            playMode = mode
-                            writePlayMode(playModeFile, mode)
-                            controller?.sendCustomCommand(
-                                SessionCommand(CMD_SET_MODE, Bundle.EMPTY),
-                                Bundle().apply { putString(ARG_MODE, mode.name) },
+                                RootTab.Discover -> DiscoverScreen(
+                                    state = discoverState,
+                                    client = active,
+                                    scope = scope,
+                                    loading = loading,
+                                    isPlaying = musicIsPlaying,
+                                    currentTrackId = if (isRadioActive) null else currentTrack?.id,
+                                    sessionReady = sessionReady,
+                                    bottomInset = subPageBottomInset,
+                                    onPlay = { queue, index, request ->
+                                        startPlay(queue, index, request)
+                                        tab = RootTab.Home
+                                    },
+                                    activeRadioId = activeRadio?.id,
+                                    radioIsPlaying = radioIsPlaying,
+                                    onPlayRadio = { station, list -> playRadioStation(station, list) },
+                                    onOpenRadio = { page = RootPage.Radio },
+                                    needsLogin = !hasSession,
+                                    onOpenLogin = { page = RootPage.Login },
+                                )
+
+                                RootTab.Settings -> SettingsScreen(
+                                    client = active,
+                                    account = account,
+                                    qualityFile = qualityFile,
+                                    cacheLimitFile = cacheLimitFile,
+                                    pageCount = pageCount,
+                                    themeSummary = "${themeLabel(themeMode)} · ${uiStyleLabel(uiStyle)} · ${themeColorLabel(themeColor)} · ${paletteStyleLabel(paletteStyle)}",
+                                    guideDebug = guideDebug,
+                                    backdropAlpha = backdropAlpha,
+                                    hapticLevel = hapticLevel,
+                                    playButtonStyle = playButtonStyle,
+                                    appVersion = appVersion,
+                                    bottomInset = subPageBottomInset,
+                                    onBackdropAlphaChange = { a ->
+                                        backdropAlpha = a
+                                        writeBackdropAlpha(backdropAlphaFile, a)
+                                    },
+                                    onHapticLevelChange = { lvl ->
+                                        hapticLevel = lvl
+                                        writeHapticLevel(hapticFile, lvl)
+                                    },
+                                    onPlayButtonStyleChange = { style ->
+                                        playButtonStyle = style
+                                        writePlayButtonStyle(playButtonStyleFile, style)
+                                    },
+                                    onQualityChanged = {
+                                        controller?.sendCustomCommand(
+                                            SessionCommand(CMD_REFRESH_QUALITY, Bundle.EMPTY),
+                                            Bundle.EMPTY,
+                                        )
+                                    },
+                                    onPageCountChange = { pages ->
+                                        pageCount = pages
+                                        writePageCount(pagesFile, pages)
+                                    },
+                                    onOpenLogin = { page = RootPage.Login },
+                                    onOpenTheme = { page = RootPage.Theme },
+                                    onOpenAbout = { page = RootPage.About },
+                                    onGuideDebugChange = { enabled ->
+                                        guideDebug = enabled
+                                        writeGuideDebug(guideDebugFile, enabled)
+                                    },
+                                    onLogout = { logout(active) },
+                                )
+                            }
+                        }
+
+                        // 底部控制区：简洁模式为悬浮胶囊，Material You 为固定贴底栏
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .then(if (isCleanMode) Modifier.navigationBarsPadding() else Modifier),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            if (miniRadio != null) {
+                                RadioPlayerBar(
+                                    station = miniRadio,
+                                    program = activeProgram,
+                                    liveProgram = liveProgram,
+                                    isPlaying = radioIsPlaying,
+                                    positionMs = positionState,
+                                    durationMs = durationState,
+                                    playButtonStyle = playButtonStyle,
+                                    onToggle = { togglePlayback() },
+                                    onPrevious = {
+                                        controller?.sendCustomCommand(
+                                            SessionCommand(CMD_PREVIOUS, Bundle.EMPTY),
+                                            Bundle.EMPTY,
+                                        )
+                                    },
+                                    onNext = {
+                                        controller?.sendCustomCommand(
+                                            SessionCommand(CMD_NEXT, Bundle.EMPTY),
+                                            Bundle.EMPTY,
+                                        )
+                                    },
+                                    onOpen = { page = RootPage.RadioPlayer(fromRadioList = false) },
+                                )
+                            } else if (miniTrack != null) {
+                                PlayerBar(
+                                    track = miniTrack,
+                                    isPlaying = musicIsPlaying,
+                                    positionMs = positionState,
+                                    durationMs = durationState,
+                                    playButtonStyle = playButtonStyle,
+                                    onToggle = { togglePlayback() },
+                                    onPrevious = {
+                                        controller?.sendCustomCommand(
+                                            SessionCommand(CMD_PREVIOUS, Bundle.EMPTY),
+                                            Bundle.EMPTY,
+                                        )
+                                    },
+                                    onNext = {
+                                        controller?.sendCustomCommand(
+                                            SessionCommand(CMD_NEXT, Bundle.EMPTY),
+                                            Bundle.EMPTY,
+                                        )
+                                    },
+                                    onSeek = { ms ->
+                                        controller?.seekTo(ms)
+                                        positionState.longValue = ms
+                                    },
+                                    onOpen = { tab = RootTab.Home },
+                                )
+                            }
+                            if (isCleanMode) {
+                                FloatingCleanNavBar(
+                                    current = tab,
+                                    onSelect = { tab = it },
+                                    modifier = Modifier.padding(horizontal = 28.dp, vertical = 10.dp),
+                                )
+                            } else {
+                                MaterialFixedNavBar(
+                                    current = tab,
+                                    transparent = (tab == RootTab.Home),
+                                    onSelect = { tab = it },
+                                )
+                            }
+                        }
+
+                        // 引导提示置灰层：放在最外层全屏 Box，100% 覆盖顶部状态栏、主内容与底部导航栏！
+                        if (tab == RootTab.Home && showGuide && currentTrack != null) {
+                            SwipeGuideOverlay(
+                                onDismiss = {
+                                    showGuide = false
+                                    writeGuideSeen(guideFile)
+                                },
                             )
-                        },
-                        onLoadMore = { loadMoreQueue(active) },
-                        onRefresh = { refreshHome(active) },
-                        onOpenSearch = { page = RootPage.Search },
-                        onOpenAlbumForTrack = { t -> page = RootPage.TrackAlbumLookup(t) },
-                        onOpenArtistForTrack = { t -> page = RootPage.TrackArtistLookup(t) },
-                        onOpenSettings = { tab = RootTab.Settings },
-                        onStartSleepTimer = { minutes ->
-                            val total = minutes.coerceAtLeast(1) * 60_000L
-                            sleepRemainingMs = total
-                            sleepDeadline = SystemClock.elapsedRealtime() + total
-                        },
-                        onCancelSleepTimer = {
-                            sleepDeadline = null
-                            sleepRemainingMs = 0L
-                        },
-                        needsLogin = !hasSession,
-                        onOpenLogin = { page = RootPage.Login },
-                    )
-
-                    RootTab.Discover -> DiscoverScreen(
-                        state = discoverState,
-                        client = active,
-                        scope = scope,
-                        loading = loading,
-                        isPlaying = isPlaying,
-                        currentTrackId = currentTrack?.id,
-                        sessionReady = sessionReady,
-                        bottomInset = subPageBottomInset,
-                        onPlay = { queue, index, request ->
-                            startPlay(queue, index, request)
-                            tab = RootTab.Home
-                        },
-                        needsLogin = !hasSession,
-                        onOpenLogin = { page = RootPage.Login },
-                    )
-
-                    RootTab.Settings -> SettingsScreen(
-                        client = active,
-                        account = account,
-                        qualityFile = qualityFile,
-                        cacheLimitFile = cacheLimitFile,
-                        pageCount = pageCount,
-                        themeSummary = "${themeLabel(themeMode)} · ${uiStyleLabel(uiStyle)} · ${themeColorLabel(themeColor)} · ${paletteStyleLabel(paletteStyle)}",
-                        guideDebug = guideDebug,
-                        backdropAlpha = backdropAlpha,
-                        hapticLevel = hapticLevel,
-                        playButtonStyle = playButtonStyle,
-                        appVersion = appVersion,
-                        bottomInset = subPageBottomInset,
-                        onBackdropAlphaChange = { a ->
-                            backdropAlpha = a
-                            writeBackdropAlpha(backdropAlphaFile, a)
-                        },
-                        onHapticLevelChange = { lvl ->
-                            hapticLevel = lvl
-                            writeHapticLevel(hapticFile, lvl)
-                        },
-                        onPlayButtonStyleChange = { style ->
-                            playButtonStyle = style
-                            writePlayButtonStyle(playButtonStyleFile, style)
-                        },
-                        onQualityChanged = {
-                            controller?.sendCustomCommand(
-                                SessionCommand(CMD_REFRESH_QUALITY, Bundle.EMPTY),
-                                Bundle.EMPTY,
-                            )
-                        },
-                        onPageCountChange = { pages ->
-                            pageCount = pages
-                            writePageCount(pagesFile, pages)
-                        },
-                        onOpenLogin = { page = RootPage.Login },
-                        onOpenTheme = { page = RootPage.Theme },
-                        onOpenAbout = { page = RootPage.About },
-                        onGuideDebugChange = { enabled ->
-                            guideDebug = enabled
-                            writeGuideDebug(guideDebugFile, enabled)
-                        },
-                        onLogout = { logout(active) },
-                    )
+                        }
+                    }
                 }
-            }
-
-            // 底部控制区：简洁模式为悬浮胶囊，Material You 为固定贴底栏
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .then(if (isCleanMode) Modifier.navigationBarsPadding() else Modifier),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                if (miniTrack != null) {
-                    PlayerBar(
-                        track = miniTrack,
-                        isPlaying = isPlaying,
-                        positionMs = positionState,
-                        durationMs = durationState,
-                        playButtonStyle = playButtonStyle,
-                        onToggle = { togglePlayback() },
-                        onPrevious = {
-                            controller?.sendCustomCommand(
-                                SessionCommand(CMD_PREVIOUS, Bundle.EMPTY),
-                                Bundle.EMPTY,
-                            )
-                        },
-                        onNext = {
-                            controller?.sendCustomCommand(
-                                SessionCommand(CMD_NEXT, Bundle.EMPTY),
-                                Bundle.EMPTY,
-                            )
-                        },
-                        onSeek = { ms ->
-                            controller?.seekTo(ms)
-                            positionState.longValue = ms
-                        },
-                        onOpen = { tab = RootTab.Home },
-                    )
-                }
-                if (isCleanMode) {
-                    FloatingCleanNavBar(
-                        current = tab,
-                        onSelect = { tab = it },
-                        modifier = Modifier.padding(horizontal = 28.dp, vertical = 10.dp),
-                    )
-                } else {
-                    MaterialFixedNavBar(
-                        current = tab,
-                        transparent = (tab == RootTab.Home),
-                        onSelect = { tab = it },
-                    )
-                }
-            }
-
-            // 引导提示置灰层：放在最外层全屏 Box，100% 覆盖顶部状态栏、主内容与底部导航栏！
-            if (tab == RootTab.Home && showGuide && currentTrack != null) {
-                SwipeGuideOverlay(
-                    onDismiss = {
-                        showGuide = false
-                        writeGuideSeen(guideFile)
-                    },
-                )
             }
         }
     }

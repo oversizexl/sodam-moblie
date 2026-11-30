@@ -3,6 +3,8 @@ package org.sodahub.sodam
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import org.sodahub.sodam.ui.RadioProgram
+import org.sodahub.sodam.ui.RadioStation
 import uniffi.sodam_ffi.SodaClient
 import uniffi.sodam_ffi.Track
 import java.util.concurrent.atomic.AtomicBoolean
@@ -19,8 +21,15 @@ const val CMD_NEXT = "org.sodahub.sodam.NEXT"
 const val CMD_PREVIOUS = "org.sodahub.sodam.PREVIOUS"
 const val CMD_SET_MODE = "org.sodahub.sodam.SET_MODE"
 const val CMD_REFRESH_QUALITY = "org.sodahub.sodam.REFRESH_QUALITY"
+const val CMD_PLAY_RADIO = "org.sodahub.sodam.PLAY_RADIO"
+const val CMD_PLAY_RADIO_PROGRAM = "org.sodahub.sodam.PLAY_RADIO_PROGRAM"
 const val ARG_INDEX = "index"
 const val ARG_MODE = "mode"
+const val ARG_PROGRAM_ID = "program_id"
+const val ARG_STREAM_URL = "stream_url"
+const val ARG_TITLE = "title"
+const val ARG_SUBTITLE = "subtitle"
+const val ARG_COVER_URL = "cover_url"
 
 /**
  * UI 与 [PlaybackService] 共享的播放状态。
@@ -106,6 +115,77 @@ object PlaybackHub {
     /** 当前队列来自推荐时可自动追加；`null` 表示队列不可延长。 */
     @Volatile
     var recommendRequest: Pair<Long, String>? = null
+
+    // ---- 全国电台独立会话状态（与汽水音乐队列严格隔离） ----
+
+    @Volatile
+    var radioQueue: List<RadioStation> = emptyList()
+
+    @Volatile
+    var radioIndex: Int = -1
+
+    private val activeRadioState = MutableStateFlow<RadioStation?>(null)
+    val activeRadioFlow: StateFlow<RadioStation?> = activeRadioState
+    var activeRadio: RadioStation?
+        get() = activeRadioState.value
+        set(value) {
+            activeRadioState.value = value
+        }
+
+    private val activeProgramState = MutableStateFlow<RadioProgram?>(null)
+    val activeProgramFlow: StateFlow<RadioProgram?> = activeProgramState
+    var activeProgram: RadioProgram?
+        get() = activeProgramState.value
+        set(value) {
+            activeProgramState.value = value
+        }
+
+    private val liveProgramState = MutableStateFlow<RadioProgram?>(null)
+    val liveProgramFlow: StateFlow<RadioProgram?> = liveProgramState
+    var liveProgram: RadioProgram?
+        get() = liveProgramState.value
+        set(value) {
+            liveProgramState.value = value
+        }
+
+    private val radioErrorState = MutableStateFlow<String?>(null)
+    val radioErrorFlow: StateFlow<String?> = radioErrorState
+    var radioError: String?
+        get() = radioErrorState.value
+        set(value) {
+            radioErrorState.value = value
+        }
+
+    val isRadioActive: Boolean
+        get() = activeRadioState.value != null
+
+    fun clearRadioSession() {
+        activeRadioState.value = null
+        activeProgramState.value = null
+        liveProgramState.value = null
+        radioErrorState.value = null
+    }
+
+    fun nextRadioIndex(from: Int): Int? {
+        if (radioQueue.isEmpty()) return null
+        if (radioQueue.size == 1) return 0
+        for (offset in 1..radioQueue.size) {
+            val idx = ((if (from >= 0) from else -1) + offset) % radioQueue.size
+            if (radioQueue[idx].streamUrl.isNotBlank()) return idx
+        }
+        return ((if (from >= 0) from else -1) + 1) % radioQueue.size
+    }
+
+    fun previousRadioIndex(from: Int): Int? {
+        if (radioQueue.isEmpty()) return null
+        if (radioQueue.size == 1) return 0
+        val size = radioQueue.size
+        for (offset in 1..size) {
+            val idx = ((if (from >= 0) from else 0) - offset + size * 2) % size
+            if (radioQueue[idx].streamUrl.isNotBlank()) return idx
+        }
+        return ((if (from > 0) from else size) - 1) % size
+    }
 
     fun nextIndex(from: Int, shuffle: Boolean): Int? {
         if (queue.isEmpty()) return null

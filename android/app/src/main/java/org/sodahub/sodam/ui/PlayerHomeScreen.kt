@@ -176,6 +176,8 @@ internal fun PlayerHomeScreen(
     onCancelSleepTimer: () -> Unit,
     needsLogin: Boolean,
     onOpenLogin: () -> Unit,
+    activeRadioName: String? = null,
+    onOpenRadioControl: () -> Unit = {},
 ) {
     var showQueue by remember { mutableStateOf(false) }
     var showMore by remember { mutableStateOf(false) }
@@ -399,6 +401,40 @@ internal fun PlayerHomeScreen(
                             contentDescription = "更多",
                             modifier = Modifier.size(19.dp),
                             tint = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+
+                if (!activeRadioName.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
+                            .border(
+                                0.8.dp,
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+                                RoundedCornerShape(14.dp),
+                            )
+                            .bounceClick(scaleDown = 0.97f, onClick = onOpenRadioControl)
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_radio),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "正在收听电台：$activeRadioName · 点击返回控制",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
                     }
                 }
@@ -792,7 +828,7 @@ internal fun PlayerHomeScreen(
  * 3. 背景透明度（浓度）由 [intensity]（0f..1f）实时驱动，支持在设置页自定义。
  */
 @Composable
-private fun AmbientCoverBackdrop(coverUrl: String, intensity: Float) {
+internal fun AmbientCoverBackdrop(coverUrl: String, intensity: Float) {
     val context = LocalContext.current
     val surface = MaterialTheme.colorScheme.background
     val fallbackPrimary = MaterialTheme.colorScheme.primary
@@ -1038,7 +1074,7 @@ private fun BottomControls(
  * - 按住拖动：轨道平稳加粗至 7dp，滑点放大带半透明光环，并悬浮显示实时时间气泡；
  */
 @Composable
-private fun FluidSeekBar(
+internal fun FluidSeekBar(
     positionMs: Long,
     durationMs: Long,
     enabled: Boolean,

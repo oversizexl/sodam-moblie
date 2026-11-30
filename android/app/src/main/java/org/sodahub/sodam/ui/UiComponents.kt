@@ -151,6 +151,7 @@ internal fun SectionLabel(
     title: String,
     modifier: Modifier = Modifier,
     subtitle: String? = null,
+    onSubtitleClick: (() -> Unit)? = null,
 ) {
     Row(
         modifier = modifier
@@ -170,8 +171,22 @@ internal fun SectionLabel(
         if (!subtitle.isNullOrBlank()) {
             Text(
                 text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = if (onSubtitleClick != null) FontWeight.SemiBold else FontWeight.Normal,
+                ),
+                color = if (onSubtitleClick != null) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = if (onSubtitleClick != null) {
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onSubtitleClick)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                } else {
+                    Modifier
+                },
             )
         }
     }
