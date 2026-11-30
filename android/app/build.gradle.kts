@@ -27,8 +27,19 @@ android {
         }
     }
 
-    // 发布签名从环境变量读取（CI secrets）；未配置时 release 退回 debug 签名，保证产物可安装。
+    // 发布签名从环境变量读取（CI secrets）；本地未配置时 release 退回 debug 签名，保证可直接安装调试。
+    // CI 会设置 SODAM_REQUIRE_RELEASE_SIGNING=true，缺少密钥时直接失败，避免发布签名不一致的 APK。
     val releaseStore = System.getenv("SODAM_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    val requireReleaseSigning = System.getenv("SODAM_REQUIRE_RELEASE_SIGNING")?.toBoolean() == true
+    if (requireReleaseSigning && releaseStore == null) {
+        throw GradleException(
+            "SODAM_REQUIRE_RELEASE_SIGNING=true，但未配置 SODAM_KEYSTORE_PATH；" +
+                "拒绝构建 debug 签名的 release APK。",
+        )
+    }
+    if (releaseStore != null && !file(releaseStore).isFile) {
+        throw GradleException("SODAM_KEYSTORE_PATH 指向的文件不存在: $releaseStore")
+    }
     signingConfigs {
         if (releaseStore != null) {
             create("release") {

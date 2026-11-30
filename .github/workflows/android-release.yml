@@ -24,6 +24,36 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Prepare release signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SODAM_KEYSTORE_BASE64 }}
+          SODAM_KEYSTORE_PASSWORD: ${{ secrets.SODAM_KEYSTORE_PASSWORD }}
+          SODAM_KEY_ALIAS: ${{ secrets.SODAM_KEY_ALIAS }}
+          SODAM_KEY_PASSWORD: ${{ secrets.SODAM_KEY_PASSWORD }}
+        run: |
+          set -e
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::error::缺少 SODAM_KEYSTORE_BASE64 secret，拒绝发布 debug 签名的 APK。请参考 README「发布签名」配置 Secrets。"
+            exit 1
+          fi
+          if [ -z "${SODAM_KEYSTORE_PASSWORD:-}" ] || [ -z "${SODAM_KEY_ALIAS:-}" ] || [ -z "${SODAM_KEY_PASSWORD:-}" ]; then
+            echo "::error::缺少 SODAM_KEYSTORE_PASSWORD / SODAM_KEY_ALIAS / SODAM_KEY_PASSWORD secret。"
+            exit 1
+          fi
+          KEYSTORE_PATH="$RUNNER_TEMP/sodam-release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::keystore 解码失败，请检查 SODAM_KEYSTORE_BASE64 是否为合法 base64。"
+            exit 1
+          fi
+          {
+            echo "SODAM_KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "SODAM_KEYSTORE_PASSWORD=$SODAM_KEYSTORE_PASSWORD"
+            echo "SODAM_KEY_ALIAS=$SODAM_KEY_ALIAS"
+            echo "SODAM_KEY_PASSWORD=$SODAM_KEY_PASSWORD"
+            echo "SODAM_REQUIRE_RELEASE_SIGNING=true"
+          } >> "$GITHUB_ENV"
+
       - name: Resolve version & release tag
         run: |
           set -e
@@ -129,6 +159,20 @@ jobs:
           sha256sum "$out" > "${out}.sha256"
           echo "APK_PATH=$out" >> "$GITHUB_ENV"
           echo "APK_SHA_PATH=${out}.sha256" >> "$GITHUB_ENV"
+
+      - name: Verify APK signature
+        run: |
+          set -e
+          APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::未找到 apksigner，无法校验 APK 签名。"
+            exit 1
+          fi
+          "$APKSIGNER" verify --print-certs "$APK_PATH" | tee "${APK_PATH}.certs.txt"
+          if grep -qi "CN=Android Debug" "${APK_PATH}.certs.txt"; then
+            echo "::error::APK 使用 debug 证书签名，拒绝发布。"
+            exit 1
+          fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v5

@@ -131,7 +131,25 @@ cd android
 ./gradlew assembleRelease
 ```
 
-> **签名说明**：`assembleRelease` 默认读取环境变量 `SODAM_KEYSTORE_PATH`、`SODAM_KEYSTORE_PASSWORD`、`SODAM_KEY_ALIAS`、`SODAM_KEY_PASSWORD`；未配置时会自动回退到 debug 签名，确保本地可直接安装调试。
+> **签名说明**：`assembleRelease` 通过环境变量 `SODAM_KEYSTORE_PATH`、`SODAM_KEYSTORE_PASSWORD`、`SODAM_KEY_ALIAS`、`SODAM_KEY_PASSWORD` 读取 release 签名；本地未配置时会回退到 debug 签名，便于直接安装调试。
+
+### 3. 发布签名（GitHub Actions）
+
+CI 发布必须使用固定的 release 密钥。否则每次构建都会生成不同的 debug 证书，用户无法覆盖安装升级。首次配置：
+
+1. 生成密钥并妥善备份（密钥丢失后无法再覆盖发布）：
+   ```bash
+   keytool -genkeypair -keystore sodam-release.jks -alias sodam \
+     -keyalg RSA -keysize 2048 -validity 10000
+   ```
+2. 编码为 base64：Linux 用 `base64 -w0 sodam-release.jks`，macOS 用 `base64 -i sodam-release.jks`。
+3. 在仓库 Settings → Secrets and variables → Actions 添加：
+   - `SODAM_KEYSTORE_BASE64`：上一步输出的 base64 内容
+   - `SODAM_KEYSTORE_PASSWORD`：keystore 密码
+   - `SODAM_KEY_ALIAS`：`sodam`
+   - `SODAM_KEY_PASSWORD`：密钥密码（与 keystore 密码一致即可）
+
+工作流会在构建前检查 Secrets，缺失时直接失败；构建后用 `apksigner` 校验证书，若发现仍是 debug 签名则拒绝发布。切换签名后的第一个版本需要用户卸载旧包重装一次，之后即可正常覆盖升级。
 
 ---
 
