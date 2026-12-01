@@ -59,6 +59,7 @@ class MainActivity : ComponentActivity() {
         val backdropAlphaFile = File(filesDir, "backdrop_alpha.txt").absolutePath
         val playButtonStyleFile = File(filesDir, "play_button_style.txt").absolutePath
         val updateProxyFile = File(filesDir, "update_proxy.txt").absolutePath
+        val ignoredUpdateFile = File(filesDir, "ignored_update_version.txt").absolutePath
         setContent {
             SodamApp(
                 deviceFile = deviceFile,
@@ -82,6 +83,7 @@ class MainActivity : ComponentActivity() {
                 backdropAlphaFile = backdropAlphaFile,
                 playButtonStyleFile = playButtonStyleFile,
                 updateProxyFile = updateProxyFile,
+                ignoredUpdateFile = ignoredUpdateFile,
             )
         }
     }

@@ -108,9 +108,11 @@ import org.sodahub.sodam.ui.RadioProgram
 import org.sodahub.sodam.ui.RadioRepository
 import org.sodahub.sodam.ui.RadioScreen
 import org.sodahub.sodam.ui.RadioStation
+import org.sodahub.sodam.ui.ReleaseCheckResult
 import org.sodahub.sodam.ui.SearchScreen
 import org.sodahub.sodam.ui.SettingsScreen
 import org.sodahub.sodam.ui.SodamTheme
+import org.sodahub.sodam.ui.StartupUpdateDialog
 import org.sodahub.sodam.ui.ThemeScreen
 import org.sodahub.sodam.ui.TrackDownloader
 import org.sodahub.sodam.ui.TrackLinkDetailScreen
@@ -121,7 +123,11 @@ import org.sodahub.sodam.ui.PlayButtonStyle
 import org.sodahub.sodam.ui.UpdateProxy
 import org.sodahub.sodam.ui.clearCookie
 import org.sodahub.sodam.ui.clearSavedScene
+import org.sodahub.sodam.ui.downloadUpdateApk
+import org.sodahub.sodam.ui.fetchLatestRelease
+import org.sodahub.sodam.ui.installApk
 import org.sodahub.sodam.ui.nextMode
+import org.sodahub.sodam.ui.openUrlInBrowser
 import org.sodahub.sodam.ui.paletteStyleLabel
 import org.sodahub.sodam.ui.readBackdropAlpha
 import org.sodahub.sodam.ui.readCacheLimit
@@ -130,6 +136,7 @@ import org.sodahub.sodam.ui.readGuideDebug
 import org.sodahub.sodam.ui.readGuideSeen
 import org.sodahub.sodam.ui.readHapticLevel
 import org.sodahub.sodam.ui.readHomeQueue
+import org.sodahub.sodam.ui.readIgnoredUpdateVersion
 import org.sodahub.sodam.ui.readPageCount
 import org.sodahub.sodam.ui.readPlayButtonStyle
 import org.sodahub.sodam.ui.readPlayMode
@@ -149,6 +156,7 @@ import org.sodahub.sodam.ui.writeGuideDebug
 import org.sodahub.sodam.ui.writeGuideSeen
 import org.sodahub.sodam.ui.writeHapticLevel
 import org.sodahub.sodam.ui.writeHomeQueue
+import org.sodahub.sodam.ui.writeIgnoredUpdateVersion
 import org.sodahub.sodam.ui.writePageCount
 import org.sodahub.sodam.ui.writePlayButtonStyle
 import org.sodahub.sodam.ui.writePlayMode
@@ -163,6 +171,9 @@ import uniffi.sodam_ffi.SodaClient
 import uniffi.sodam_ffi.SodaException
 import uniffi.sodam_ffi.Scene
 import uniffi.sodam_ffi.Track
+
+@Volatile
+private var startupUpdateCheckedInProcess = false
 
 private enum class RootTab(val label: String) {
     Home("首页"),
@@ -210,6 +221,7 @@ fun SodamApp(
     backdropAlphaFile: String,
     playButtonStyleFile: String,
     updateProxyFile: String,
+    ignoredUpdateFile: String,
 ) {
     var themeMode by remember { mutableStateOf(readTheme(themeFile)) }
     var themeColor by remember { mutableStateOf(readThemeColor(themeColorFile)) }
@@ -270,6 +282,12 @@ fun SodamApp(
         }
         var sleepDeadline by remember { mutableStateOf<Long?>(null) }
         var sleepRemainingMs by remember { mutableLongStateOf(0L) }
+        var pendingUpdate by remember { mutableStateOf<ReleaseCheckResult?>(null) }
+        var updateDialogVisible by remember { mutableStateOf(false) }
+        var updateDownloading by remember { mutableStateOf(false) }
+        var updateDownloadProgress by remember { mutableFloatStateOf(-1f) }
+        var updateDownloadedApk by remember { mutableStateOf<java.io.File?>(null) }
+        var updateDownloadError by remember { mutableStateOf("") }
 
         val context = LocalContext.current
         @Suppress("DEPRECATION")
@@ -312,6 +330,20 @@ fun SodamApp(
         LaunchedEffect(Unit) {
             CachedAudio.init(cacheDir)
             CachedAudio.refresh()
+        }
+
+        // 冷启动延后静默检查一次应用更新：不阻塞开屏与起播，未忽略的新版本自动弹窗提醒。
+        LaunchedEffect(Unit) {
+            if (startupUpdateCheckedInProcess) return@LaunchedEffect
+            startupUpdateCheckedInProcess = true
+            delay(1_800)
+            val ignored = withContext(Dispatchers.IO) { readIgnoredUpdateVersion(ignoredUpdateFile) }
+            val result = withContext(Dispatchers.IO) { fetchLatestRelease(appVersion, updateProxy) }
+            val info = result.getOrNull() ?: return@LaunchedEffect
+            if (info.hasUpdate && info.versionTag != ignored) {
+                pendingUpdate = info
+                updateDialogVisible = true
+            }
         }
 
         // 从手机文件管理器等外部应用返回前台时，重新核验已下载物理文件是否存在。
@@ -1258,11 +1290,95 @@ fun SodamApp(
                         }
 
                         // 引导提示置灰层：放在最外层全屏 Box，100% 覆盖顶部状态栏、主内容与底部导航栏！
-                        if (tab == RootTab.Home && showGuide && currentTrack != null) {
+                        val guideActive = tab == RootTab.Home && showGuide && currentTrack != null
+                        if (guideActive) {
                             SwipeGuideOverlay(
                                 onDismiss = {
                                     showGuide = false
                                     writeGuideSeen(guideFile)
+                                },
+                            )
+                        }
+
+                        // 启动自动检查更新弹框：等待引导层收起且处于主页面后再弹出，避免多层遮罩重叠。
+                        val updateTarget = pendingUpdate
+                        if (updateTarget != null && updateDialogVisible && !guideActive && page == RootPage.Main) {
+                            StartupUpdateDialog(
+                                release = updateTarget,
+                                currentVersion = appVersion,
+                                updateProxy = updateProxy,
+                                downloading = updateDownloading,
+                                downloadProgress = updateDownloadProgress,
+                                downloadedApk = updateDownloadedApk,
+                                errorMessage = updateDownloadError,
+                                onStartUpdate = {
+                                    val apkUrl = updateTarget.apkUrl ?: return@StartupUpdateDialog
+                                    if (updateDownloading) return@StartupUpdateDialog
+                                    updateDownloading = true
+                                    updateDownloadError = ""
+                                    updateDownloadProgress = -1f
+                                    scope.launch {
+                                        var lastReportedPct = -1
+                                        val dlResult = withContext(Dispatchers.IO) {
+                                            downloadUpdateApk(
+                                                context = context,
+                                                rawUrl = apkUrl,
+                                                proxy = updateProxy,
+                                                versionTag = updateTarget.versionTag,
+                                                onProgress = { p ->
+                                                    val pct = (p * 100).toInt().coerceIn(0, 100)
+                                                    if (pct != lastReportedPct) {
+                                                        lastReportedPct = pct
+                                                        scope.launch { updateDownloadProgress = p }
+                                                    }
+                                                },
+                                            )
+                                        }
+                                        updateDownloading = false
+                                        dlResult.fold(
+                                            onSuccess = { apk ->
+                                                updateDownloadedApk = apk
+                                                homeStatus = "更新包已就绪，正在调起安装"
+                                                installApk(context, apk) { msg ->
+                                                    if (updateDialogVisible) {
+                                                        updateDownloadError = msg
+                                                    } else {
+                                                        homeStatus = msg
+                                                    }
+                                                }
+                                            },
+                                            onFailure = { err ->
+                                                val errMsg = "下载失败：${err.message ?: "请尝试更换更新代理"}"
+                                                updateDownloadError = errMsg
+                                                if (!updateDialogVisible) {
+                                                    homeStatus = errMsg
+                                                }
+                                            },
+                                        )
+                                    }
+                                },
+                                onInstallReady = { apk ->
+                                    installApk(context, apk) { msg ->
+                                        updateDownloadError = msg
+                                        homeStatus = msg
+                                    }
+                                },
+                                onOpenBrowser = {
+                                    openUrlInBrowser(context, updateTarget.htmlUrl)
+                                },
+                                onDismiss = {
+                                    updateDialogVisible = false
+                                    if (updateDownloading) {
+                                        homeStatus = "正在后台下载更新…"
+                                    }
+                                },
+                                onIgnoreVersion = {
+                                    updateDialogVisible = false
+                                    pendingUpdate = null
+                                    val tag = updateTarget.versionTag
+                                    scope.launch(Dispatchers.IO) {
+                                        writeIgnoredUpdateVersion(ignoredUpdateFile, tag)
+                                    }
                                 },
                             )
                         }

@@ -661,3 +661,15 @@ internal fun writeUpdateProxy(path: String, proxy: UpdateProxy) {
         }
     }
 }
+
+internal fun readIgnoredUpdateVersion(path: String): String =
+    runCatching { File(path).takeIf { it.isFile }?.readText()?.trim().orEmpty() }.getOrDefault("")
+
+internal fun writeIgnoredUpdateVersion(path: String, versionTag: String) {
+    runCatching {
+        File(path).apply {
+            parentFile?.mkdirs()
+            writeText(versionTag.trim())
+        }
+    }
+}

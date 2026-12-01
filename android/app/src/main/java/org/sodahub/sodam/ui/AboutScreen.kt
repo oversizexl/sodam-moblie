@@ -77,7 +77,7 @@ private const val REPO_URL = "https://github.com/oversizexl/sodam-moblie"
 private const val LATEST_RELEASE_API = "https://api.github.com/repos/oversizexl/sodam-moblie/releases/latest"
 private const val LATEST_RELEASE_WEB = "https://github.com/oversizexl/sodam-moblie/releases/latest"
 
-private data class ReleaseCheckResult(
+internal data class ReleaseCheckResult(
     val versionTag: String,
     val title: String,
     val notes: String,
@@ -507,7 +507,7 @@ fun AboutScreen(
     }
 }
 
-private fun openUrlInBrowser(context: Context, url: String) {
+internal fun openUrlInBrowser(context: Context, url: String) {
     runCatching {
         context.startActivity(
             Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
@@ -517,7 +517,7 @@ private fun openUrlInBrowser(context: Context, url: String) {
     }
 }
 
-private fun installApk(
+internal fun installApk(
     context: Context,
     apkFile: File,
     onFeedback: (String) -> Unit,
@@ -549,7 +549,7 @@ private fun installApk(
     }
 }
 
-private fun fetchLatestRelease(
+internal fun fetchLatestRelease(
     currentVersion: String,
     proxy: UpdateProxy,
 ): Result<ReleaseCheckResult> = runCatching {
@@ -622,45 +622,61 @@ private fun fetchLatestRelease(
         )
     }
 
-    // 兜底：若 API 均被阻断，在开启代理时尝试通过 releases/latest 跳转链接解析最新 tag。
-    if (proxy != UpdateProxy.Off) {
-        val webConn = (URL(proxy.wrapUrl(LATEST_RELEASE_WEB)).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8_000
-            readTimeout = 8_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "SodaM-Android")
+    // 兜底：若 API 均失败（例如未认证 403 限流或代理不支持 API），通过 releases/latest 跳转链接解析最新 tag。
+    val webUrl = proxy.wrapUrl(LATEST_RELEASE_WEB)
+    val webConn = (URL(webUrl).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 8_000
+        readTimeout = 8_000
+        instanceFollowRedirects = true
+        setRequestProperty("User-Agent", "SodaM-Android")
+    }
+    try {
+        val code = webConn.responseCode
+        val finalPath = webConn.url.toString()
+        val html = if (code in 200..299) {
+            webConn.inputStream.bufferedReader().use { it.readText() }
+        } else {
+            ""
         }
-        try {
-            val code = webConn.responseCode
-            val finalPath = webConn.url.toString()
-            val html = if (code in 200..299) {
-                webConn.inputStream.bufferedReader().use { it.readText() }
-            } else {
-                ""
-            }
-            val match = Regex("""/releases/tag/([^"'/?#<>\s]+)""").find(finalPath)
-                ?: Regex("""/oversizexl/sodam-moblie/releases/tag/([^"'/?#<>\s]+)""").find(html)
-            val tag = match?.groupValues?.getOrNull(1)?.trim()
-            if (!tag.isNullOrBlank()) {
-                val cleanVer = tag.removePrefix("v").removePrefix("V")
-                return@runCatching ReleaseCheckResult(
-                    versionTag = tag,
-                    title = "SodaM Android $tag",
-                    notes = "",
-                    apkUrl = "$REPO_URL/releases/download/$tag/sodam_${cleanVer}_arm64.apk",
-                    htmlUrl = "$REPO_URL/releases/tag/$tag",
-                    hasUpdate = compareVersions(tag, currentVersion) > 0,
-                )
-            }
-        } finally {
-            webConn.disconnect()
+        val match = Regex("""/releases/tag/([^"'/?#<>\s]+)""").find(finalPath)
+            ?: Regex("""/oversizexl/sodam-moblie/releases/tag/([^"'/?#<>\s]+)""").find(html)
+        val tag = match?.groupValues?.getOrNull(1)?.trim()
+        if (!tag.isNullOrBlank()) {
+            val cleanVer = tag.removePrefix("v").removePrefix("V")
+            val bodyMatch = Regex(
+                """<div[^>]*class="[^"]*markdown-body[^"]*"[^>]*>(.*?)</div>""",
+                setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+            ).find(html)
+            val parsedNotes = bodyMatch?.groupValues?.getOrNull(1)
+                ?.replace(Regex("""<li[^>]*>"""), "\n• ")
+                ?.replace(Regex("""<br\s*/?>|</p>|</div>|</h[1-6]>"""), "\n")
+                ?.replace(Regex("""<[^>]+>"""), "")
+                ?.replace("&amp;", "&")
+                ?.replace("&lt;", "<")
+                ?.replace("&gt;", ">")
+                ?.replace("&quot;", "\"")
+                ?.replace(Regex("""\n{3,}"""), "\n\n")
+                ?.trim()
+                .orEmpty()
+            return@runCatching ReleaseCheckResult(
+                versionTag = tag,
+                title = "SodaM Android $tag",
+                notes = parsedNotes,
+                apkUrl = "$REPO_URL/releases/download/$tag/sodam_${cleanVer}_arm64.apk",
+                htmlUrl = "$REPO_URL/releases/tag/$tag",
+                hasUpdate = compareVersions(tag, currentVersion) > 0,
+            )
         }
+    } catch (e: Throwable) {
+        if (lastError == null) lastError = e
+    } finally {
+        webConn.disconnect()
     }
 
     throw (lastError ?: IllegalStateException("无法连接 GitHub Releases"))
 }
 
-private fun downloadUpdateApk(
+internal fun downloadUpdateApk(
     context: Context,
     rawUrl: String,
     proxy: UpdateProxy,
