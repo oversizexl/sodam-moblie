@@ -78,7 +78,7 @@ fun SettingsScreen(
     guideDebug: Boolean,
     backdropAlpha: Float = DEFAULT_BACKDROP_ALPHA,
     hapticLevel: HapticLevel = HapticLevel.Light,
-    playButtonStyle: PlayButtonStyle = PlayButtonStyle.ProgressRing,
+    playButtonStyle: PlayButtonStyle = DEFAULT_PLAY_BUTTON_STYLE,
     appVersion: String = "0.1.0",
     bottomInset: Dp = 96.dp,
     onBackdropAlphaChange: (Float) -> Unit = {},

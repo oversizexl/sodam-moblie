@@ -89,8 +89,8 @@ internal val QUALITY_HINTS = mapOf(
     "low" to "优先流畅（≈128k）；没有可用档位时由服务端回退",
 )
 
-/** 与桌面端一致：默认「自动」，按可用权益选最高档位；嫌流量大可在设置里改「极高」。 */
-private const val DEFAULT_QUALITY = "auto"
+/** 移动端默认「流畅」省流起播；需要高音质可在设置里调整。 */
+private const val DEFAULT_QUALITY = "low"
 
 private val QUALITY_TIERS = QUALITY_OPTIONS.map { it.first }.toSet()
 
@@ -184,11 +184,11 @@ internal fun writeTheme(path: String, value: String) {
 
 // ---- 主题色 / 界面风格 ----
 
-internal const val DEFAULT_THEME_COLOR = "34d6c4"
+internal const val DEFAULT_THEME_COLOR = "4c6fff"
 internal const val DEFAULT_PALETTE_STYLE = "tonal"
-internal const val DEFAULT_UI_STYLE = "material"
 internal const val UI_STYLE_CLEAN = "clean"
 internal const val UI_STYLE_MATERIAL = "material"
+internal const val DEFAULT_UI_STYLE = UI_STYLE_CLEAN
 
 /** 预设主题色（6 位 HEX，无 #）。 */
 internal val THEME_COLOR_PRESETS = listOf(
@@ -233,7 +233,7 @@ internal val UI_STYLES = listOf(
 )
 
 internal fun uiStyleLabel(value: String): String =
-    UI_STYLES.firstOrNull { it.first == value }?.second?.first ?: "Material You"
+    UI_STYLES.firstOrNull { it.first == value }?.second?.first ?: "简洁"
 
 internal fun readUiStyle(path: String): String =
     runCatching { File(path).takeIf { it.isFile }?.readText()?.trim() }
@@ -616,9 +616,11 @@ enum class PlayButtonStyle(
     MinimalContrast("minimal", "纯粹高反差", "极简黑白反差大圆与瞬态扩散水波光圈"),
 }
 
+internal val DEFAULT_PLAY_BUTTON_STYLE = PlayButtonStyle.MinimalContrast
+
 internal fun readPlayButtonStyle(path: String): PlayButtonStyle {
     val raw = runCatching { File(path).takeIf { it.isFile }?.readText()?.trim() }.getOrNull()
-    return PlayButtonStyle.entries.firstOrNull { it.value == raw } ?: PlayButtonStyle.ProgressRing
+    return PlayButtonStyle.entries.firstOrNull { it.value == raw } ?: DEFAULT_PLAY_BUTTON_STYLE
 }
 
 internal fun writePlayButtonStyle(path: String, style: PlayButtonStyle) {

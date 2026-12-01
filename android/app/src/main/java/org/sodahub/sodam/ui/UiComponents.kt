@@ -409,7 +409,7 @@ private fun lerpFloat(start: Float, end: Float, fraction: Float): Float =
 @Composable
 internal fun MorphingPlayButton(
     isPlaying: Boolean,
-    style: PlayButtonStyle = PlayButtonStyle.ProgressRing,
+    style: PlayButtonStyle = DEFAULT_PLAY_BUTTON_STYLE,
     progress: Float = 0f,
     enabled: Boolean = true,
     size: Dp = 62.dp,
