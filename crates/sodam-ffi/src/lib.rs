@@ -36,6 +36,60 @@ pub enum SodaError {
     Internal { reason: String },
 }
 
+fn is_auth_api_code_or_msg(status_code: i64, status_msg: &str) -> bool {
+    if matches!(status_code, 1_000_016 | 1_000_006 | 7 | 401) {
+        return true;
+    }
+    let lower = status_msg.to_ascii_lowercase();
+    lower.contains("need login")
+        || lower.contains("not login")
+        || lower.contains("require cookie")
+        || lower.contains("requires cookie")
+}
+
+fn is_http_401(detail: &str) -> bool {
+    detail
+        .split("status ")
+        .nth(1)
+        .and_then(|rest| rest.chars().take(3).collect::<String>().parse::<u16>().ok())
+        == Some(401)
+}
+
+fn is_auth_detail_text(detail: &str) -> bool {
+    if is_http_401(detail) {
+        return true;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("1000016")
+        || lower.contains("1000006")
+        || lower.contains("need login")
+        || lower.contains("not login")
+        || lower.contains("require cookie")
+        || lower.contains("requires cookie")
+}
+
+fn format_auth_reason(status_code: Option<i64>, detail: &str) -> String {
+    if status_code == Some(1_000_006) || detail.contains("1000006") {
+        return "该登录态不属于汽水音乐 App（1000006 拒绝），请用汽水音乐 App 扫码登录。"
+            .to_string();
+    }
+    if let Some(code) = status_code {
+        let msg = detail.trim();
+        if msg.is_empty() || msg == "unknown error" {
+            return format!("登录已失效（错误码 {code}），请重新登录");
+        }
+        return format!("登录已失效（{code}：{msg}），请重新登录");
+    }
+    if is_http_401(detail) {
+        return "登录态已失效（HTTP 401），请重新登录".to_string();
+    }
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("need login") || lower.contains("not login") {
+        return "登录态已过期（need login），请重新登录".to_string();
+    }
+    "未登录或登录态已失效，请重新登录".to_string()
+}
+
 impl From<libresoda::SodaError> for SodaError {
     fn from(err: libresoda::SodaError) -> Self {
         match err {
@@ -43,25 +97,29 @@ impl From<libresoda::SodaError> for SodaError {
                 status_code,
                 status_msg,
             } => {
-                let reason = if status_code == 1_000_006 {
-                    "该登录态不属于汽水音乐 App（1000006 拒绝），请用汽水音乐 App 扫码登录。"
-                        .to_string()
+                if is_auth_api_code_or_msg(status_code, &status_msg) {
+                    SodaError::Auth {
+                        reason: format_auth_reason(Some(status_code), &status_msg),
+                    }
                 } else {
-                    status_msg
-                };
-                SodaError::Auth { reason }
+                    SodaError::Network {
+                        reason: format!("接口异常（{status_code}）：{status_msg}"),
+                    }
+                }
             }
             other => {
-                if other.is_cookie_required() {
-                    // 未登录 / 登录态缺失：归为鉴权错误，界面据此引导登录，而不是当网络错误反复重试。
+                let raw = other.to_string();
+                if other.is_cookie_required() || is_auth_detail_text(&raw) {
+                    // 未登录 / 登录态过期（1000016、7/need login、HTTP 401、缺 Cookie）：
+                    // 统一归为 Auth，方便上层立即判定失效并提示重登。
                     SodaError::Auth {
-                        reason: "未登录，请先登录".to_string(),
+                        reason: format_auth_reason(None, &raw),
                     }
                 } else {
                     let reason = if other.is_signer_failure() {
                         "签名服务暂时不可用，请稍后重试".to_string()
                     } else {
-                        other.to_string()
+                        raw
                     };
                     SodaError::Network { reason }
                 }
@@ -328,6 +386,19 @@ pub struct SodaClient {
     discover_seen: Mutex<Vec<String>>,
     /// 音频缓存上限（字节，0 = 不限制）。
     cache_limit: Mutex<u64>,
+    /// 按曲目 id 细粒度互斥，避免 `prefetch` 与 `resolve_track` 并发抢占同一个 `.part.lock` 导致首播失败。
+    track_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+}
+
+fn track_download_lock(
+    locks: &Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    track_id: &str,
+) -> Arc<Mutex<()>> {
+    let mut map = locks.lock().unwrap_or_else(|err| err.into_inner());
+    Arc::clone(
+        map.entry(track_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
 }
 
 /// 查回本地表里的原始 `Song`：收藏接口需要曲目媒体的 `Song::id`，而 UI 的 id 是
@@ -373,6 +444,7 @@ impl SodaClient {
             last_recommend_key: Mutex::new(None),
             discover_seen: Mutex::new(Vec::new()),
             cache_limit: Mutex::new(0),
+            track_locks: Arc::new(Mutex::new(HashMap::new())),
         }))
     }
 
@@ -455,9 +527,7 @@ impl SodaClient {
             } else {
                 response.status_info.status_msg
             };
-            return Err(SodaError::Network {
-                reason: format!("搜索失败 status_code={} {msg}", response.status_code),
-            });
+            return Err(libresoda::SodaError::api(response.status_code, msg).into());
         }
 
         let mut songs = Vec::new();
@@ -544,8 +614,17 @@ impl SodaClient {
     /// 发现页推荐歌单：优先用官方发现流的歌单分组（按服务端标题分类），
     /// 没有分组时回退到「推荐歌单」接口。
     pub fn discover_playlists(&self) -> Result<Vec<PlaylistGroup>, SodaError> {
-        // 发现流失败不致命：下面还有推荐歌单接口兜底。
-        let value = self.soda.fetch_discover().ok();
+        // 发现流失败通常不致命（还有推荐歌单接口兜底），但鉴权失效必须立刻向上通知重登。
+        let value = match self.soda.fetch_discover() {
+            Ok(value) => Some(value),
+            Err(err) => {
+                let converted: SodaError = err.into();
+                if matches!(converted, SodaError::Auth { .. }) {
+                    return Err(converted);
+                }
+                None
+            }
+        };
         let mut groups = Vec::new();
         let mut seen = HashSet::new();
         let mut exposure = Vec::new();
@@ -729,9 +808,7 @@ impl SodaClient {
                 .pointer("/status_info/status_msg")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("unknown error");
-            return Err(SodaError::Network {
-                reason: format!("音乐人热歌失败 status_code={status_code} {msg}"),
-            });
+            return Err(libresoda::SodaError::api(status_code, msg).into());
         }
         let songs = value
             .get("tracks")
@@ -872,6 +949,8 @@ impl SodaClient {
         let ext = if ext.is_empty() { "m4a" } else { ext };
         let tag = quality_tag(&self.soda.quality_preference());
         let path = self.cache_dir.join(format!("{track_id}-{tag}.{ext}"));
+        let track_lock = track_download_lock(&self.track_locks, &track_id);
+        let _download_guard = track_lock.lock().unwrap_or_else(|err| err.into_inner());
         if path.is_file() {
             let cached_label = std::fs::read_to_string(quality_sidecar(&path))
                 .ok()
@@ -928,12 +1007,15 @@ impl SodaClient {
             .cache_limit
             .lock()
             .unwrap_or_else(|err| err.into_inner());
+        let track_locks = Arc::clone(&self.track_locks);
         std::thread::spawn(move || {
             for song in songs {
                 let track_id = song_track_id(&song);
                 let ext = song.ext.trim();
                 let ext = if ext.is_empty() { "m4a" } else { ext };
                 let path = dir.join(format!("{track_id}-{tag}.{ext}"));
+                let track_lock = track_download_lock(&track_locks, &track_id);
+                let _download_guard = track_lock.lock().unwrap_or_else(|err| err.into_inner());
                 if path.is_file() {
                     continue;
                 }
@@ -1361,4 +1443,53 @@ fn load_or_generate_device(path: &Path) -> std::io::Result<QrDevice> {
     let text = serde_json::to_string(&device).map_err(std::io::Error::other)?;
     std::fs::write(path, text)?;
     Ok(device)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_expired_and_unauthenticated_errors_to_auth() {
+        assert!(matches!(
+            SodaError::from(libresoda::SodaError::api(1_000_016, "session expired")),
+            SodaError::Auth { .. }
+        ));
+        assert!(matches!(
+            SodaError::from(libresoda::SodaError::api(1_000_006, "wrong app")),
+            SodaError::Auth { .. }
+        ));
+        assert!(matches!(
+            SodaError::from(libresoda::SodaError::api(7, "need login")),
+            SodaError::Auth { .. }
+        ));
+        assert!(matches!(
+            SodaError::from(libresoda::SodaError::api(99, "need login")),
+            SodaError::Auth { .. }
+        ));
+        assert!(matches!(
+            SodaError::from(libresoda::SodaError::http(
+                "http request failed: status 401 (https://api.example/me)"
+            )),
+            SodaError::Auth { .. }
+        ));
+        assert!(matches!(
+            SodaError::from(libresoda::SodaError::invalid_input("feed requires cookie")),
+            SodaError::Auth { .. }
+        ));
+    }
+
+    #[test]
+    fn keeps_non_auth_errors_as_network() {
+        assert!(matches!(
+            SodaError::from(libresoda::SodaError::api(500, "internal server error")),
+            SodaError::Network { .. }
+        ));
+        assert!(matches!(
+            SodaError::from(libresoda::SodaError::http(
+                "http request failed: status 502 (https://api.example/feed)"
+            )),
+            SodaError::Network { .. }
+        ));
+    }
 }
