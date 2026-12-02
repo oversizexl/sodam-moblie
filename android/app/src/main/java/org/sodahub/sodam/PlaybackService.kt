@@ -14,7 +14,13 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -23,10 +29,14 @@ import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import org.sodahub.sodam.ui.AuthSessionMonitor
+import org.sodahub.sodam.ui.BilibiliAudioRepository
+import org.sodahub.sodam.ui.BilibiliCandidate
+import org.sodahub.sodam.ui.DebugLogger
 import org.sodahub.sodam.ui.RadioProgram
 import org.sodahub.sodam.ui.RadioRepository
 import org.sodahub.sodam.ui.RadioStation
-import uniffi.sodam_ffi.ResolvedTrack
+import uniffi.sodam_ffi.SodaClient
 import uniffi.sodam_ffi.Track
 import java.io.File
 
@@ -44,9 +54,16 @@ class PlaybackService : MediaSessionService() {
     private lateinit var player: ExoPlayer
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private data class ResolvedMedia(
+        val uri: Uri,
+        val quality: String,
+        val preview: Boolean,
+        val bilibiliCandidate: BilibiliCandidate? = null,
+    )
+
     /** 已预解析、排在当前曲后面的队列下标。 */
     private var nextQueueIndex: Int? = null
-    private var nextResolved: ResolvedTrack? = null
+    private var nextResolved: ResolvedMedia? = null
 
     /** 每次 playAt 自增：后台解析回来时据此丢弃过时结果。 */
     private var generation = 0
@@ -66,7 +83,10 @@ class PlaybackService : MediaSessionService() {
                 setSmallIcon(R.drawable.ic_stat_sodam)
             },
         )
-        player = ExoPlayer.Builder(this).build().apply {
+        player = ExoPlayer.Builder(this)
+            .setMediaSourceFactory(buildMediaSourceFactory())
+            .build()
+            .apply {
             setAudioAttributes(
                 AudioAttributes.Builder()
                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -102,20 +122,46 @@ class PlaybackService : MediaSessionService() {
                 val isLive = PlaybackHub.activeProgram == null && station != null && station.streamUrl.isNotBlank()
                 if (isLive && radioRetryCount < 2) {
                     val attempt = ++radioRetryCount
-                    val delayMs = attempt * 1_500L
-                    PlaybackHub.radioError = "网络波动，正在尝试重连… ($attempt/2)"
+                    val delayMs = if (attempt == 1) 400L else 1_500L
+                    PlaybackHub.radioError = "正在重连并刷新直播流… ($attempt/2)"
                     cancelRadioTimers(keepProgramTimer = true)
                     val gen = generation
                     val retryTask = Runnable {
                         if (gen != generation || !PlaybackHub.isRadioActive || PlaybackHub.activeProgram != null) {
                             return@Runnable
                         }
-                        player.prepare()
-                        player.play()
+                        Thread {
+                            val resolved = RadioRepository.refreshStationStreamBlocking(station, force = true)
+                            mainHandler.post {
+                                if (
+                                    gen != generation ||
+                                    !PlaybackHub.isRadioActive ||
+                                    PlaybackHub.activeProgram != null ||
+                                    PlaybackHub.activeRadio?.id != station.id
+                                ) {
+                                    return@post
+                                }
+                                if (resolved.streamUrl.isNotBlank() && resolved.streamUrl != station.streamUrl) {
+                                    val idx = PlaybackHub.radioIndex
+                                    if (idx in PlaybackHub.radioQueue.indices && PlaybackHub.radioQueue[idx].id == resolved.id) {
+                                        PlaybackHub.radioQueue = PlaybackHub.radioQueue.toMutableList().apply {
+                                            set(idx, resolved)
+                                        }
+                                    }
+                                    PlaybackHub.activeRadio = resolved
+                                    RadioRepository.recordLastPlayed(resolved)
+                                    startResolvedRadioPlayback(resolved, gen)
+                                } else {
+                                    player.prepare()
+                                    player.play()
+                                }
+                            }
+                        }.apply { name = "sodam-radio-retry" }.start()
                     }
                     radioRetryRunnable = retryTask
                     mainHandler.postDelayed(retryTask, delayMs)
                 } else {
+                    PlaybackHub.loading = false
                     PlaybackHub.radioError = "流地址暂不可用，可换台或查看节目回听"
                 }
             }
@@ -206,6 +252,7 @@ class PlaybackService : MediaSessionService() {
                 .add(SessionCommand(CMD_REFRESH_QUALITY, Bundle.EMPTY))
                 .add(SessionCommand(CMD_PLAY_RADIO, Bundle.EMPTY))
                 .add(SessionCommand(CMD_PLAY_RADIO_PROGRAM, Bundle.EMPTY))
+                .add(SessionCommand(CMD_PLAY_TRACK_WITH_BILIBILI, Bundle.EMPTY))
                 .build()
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(commands)
@@ -245,6 +292,16 @@ class PlaybackService : MediaSessionService() {
                         playRadioProgram(programId, title, subtitle, streamUrl, coverUrl)
                     }
                 }
+                CMD_PLAY_TRACK_WITH_BILIBILI -> {
+                    val trackId = args.getString(ARG_TRACK_ID).orEmpty()
+                    val bvid = args.getString(ARG_BVID).orEmpty()
+                    if (trackId.isNotBlank() && bvid.isNotBlank()) {
+                        val idx = PlaybackHub.queue.indexOfFirst { it.id == trackId }
+                        if (idx >= 0) {
+                            playAt(idx, forceBvid = bvid)
+                        }
+                    }
+                }
                 else -> return Futures.immediateFuture(
                     SessionResult(SessionError.ERROR_NOT_SUPPORTED),
                 )
@@ -253,14 +310,100 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    private fun playAt(index: Int) {
-        if (PlaybackHub.loading) return
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private fun buildMediaSourceFactory(): DefaultMediaSourceFactory {
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(12_000)
+            .setReadTimeoutMs(15_000)
+        val baseFactory = DefaultDataSource.Factory(this, httpFactory)
+        val bilibiliAwareFactory = DataSource.Factory {
+            val delegate = baseFactory.createDataSource()
+            object : DataSource by delegate {
+                override fun open(dataSpec: DataSpec): Long {
+                    val spec = if (BilibiliAudioRepository.isBilibiliMediaHost(dataSpec.uri.host)) {
+                        dataSpec.withAdditionalHeaders(BilibiliAudioRepository.requestHeadersForMedia())
+                    } else {
+                        dataSpec
+                    }
+                    return delegate.open(spec)
+                }
+            }
+        }
+        return DefaultMediaSourceFactory(bilibiliAwareFactory)
+    }
+
+    private fun shouldUseBilibiliFallback(track: Track): Boolean =
+        PlaybackHub.bilibiliFallbackEnabled && track.vip && !PlaybackHub.isVipAccount
+
+    private fun resolvePlaybackMedia(
+        client: SodaClient,
+        track: Track,
+        forceBvid: String? = null,
+    ): ResolvedMedia? {
+        val preferredBvid = forceBvid?.takeIf { it.isNotBlank() }
+            ?: if (shouldUseBilibiliFallback(track)) {
+                PlaybackHub.currentBilibiliMatch(track.id)?.bvid
+            } else {
+                null
+            }
+
+        if (preferredBvid != null) {
+            val resolved = BilibiliAudioRepository.resolveByBvidBlocking(track.id, preferredBvid)
+            if (resolved != null) {
+                return ResolvedMedia(
+                    uri = Uri.parse(resolved.streamUrl),
+                    quality = resolved.qualityLabel,
+                    preview = false,
+                    bilibiliCandidate = resolved.candidate,
+                )
+            }
+            if (!forceBvid.isNullOrBlank()) {
+                return null
+            }
+        }
+
+        // 点播前只要满足 track.vip && !isVipAccount 且开启兜底，直接走 B站而不先下载汽水试听片段。
+        if (shouldUseBilibiliFallback(track)) {
+            val bili = BilibiliAudioRepository.resolveBestForTrackBlocking(track)
+            if (bili != null) {
+                return ResolvedMedia(
+                    uri = Uri.parse(bili.streamUrl),
+                    quality = bili.qualityLabel,
+                    preview = false,
+                    bilibiliCandidate = bili.candidate,
+                )
+            }
+            DebugLogger.w("Playback", "B站兜底未命中或解析失败，回退汽水试听: 《${track.name}》")
+        }
+
+        val resolved = runCatching { client.resolveTrack(track.id) }
+            .onFailure {
+                AuthSessionMonitor.reportIfAuthExpired(it)
+                DebugLogger.w("Playback", "汽水音轨解析失败: 《${track.name}》", it)
+            }
+            .getOrNull() ?: return null
+
+        return ResolvedMedia(
+            uri = Uri.fromFile(File(resolved.path)),
+            quality = resolved.quality,
+            preview = resolved.preview,
+            bilibiliCandidate = null,
+        )
+    }
+
+    private fun playAt(index: Int, forceBvid: String? = null, autoSkipCount: Int = 0) {
+        if (forceBvid == null && autoSkipCount == 0 && PlaybackHub.loading) return
         val track = PlaybackHub.queue.getOrNull(index) ?: return
         val client = PlaybackHub.client ?: return
         // 若正在播电台，立即切回音乐会话并清空电台状态及后台重连/档期定时器。
         cancelRadioTimers()
         radioRetryCount = 0
         PlaybackHub.clearRadioSession()
+        // 首次未选中任何曲目时立即落定当前下标，避免解析期间或异常时死卡在 -1 且引导层无法触发。
+        if (PlaybackHub.index < 0) {
+            PlaybackHub.index = index
+        }
         // 先置加载态：旧歌继续播、旧信息继续显示，等解析完成才切换。
         PlaybackHub.loading = true
         PlaybackHub.preview = false
@@ -271,20 +414,37 @@ class PlaybackService : MediaSessionService() {
         nextResolved = null
         val gen = generation
         Thread {
-            val resolved = runCatching { client.resolveTrack(track.id) }.getOrNull()
+            val resolved = resolvePlaybackMedia(client, track, forceBvid)
             mainHandler.post {
                 if (gen != generation) return@post
                 PlaybackHub.loading = false
-                if (resolved == null) return@post
+                if (resolved == null) {
+                    if (forceBvid == null && autoSkipCount < 2 && PlaybackHub.queue.size > 1) {
+                        val next = PlaybackHub.nextIndex(
+                            index,
+                            shuffle = PlaybackHub.mode == PlaybackMode.Shuffle,
+                        )
+                        if (next != null && next != index) {
+                            DebugLogger.w("Playback", "曲目解析为空，自动顺延下一首: index=$index -> $next")
+                            playAt(next, autoSkipCount = autoSkipCount + 1)
+                        }
+                    }
+                    return@post
+                }
                 PlaybackHub.index = index
                 PlaybackHub.preview = resolved.preview
                 PlaybackHub.rememberQuality(track.id, resolved.quality)
+                if (resolved.bilibiliCandidate != null) {
+                    PlaybackHub.rememberBilibiliMatch(track.id, resolved.bilibiliCandidate)
+                } else {
+                    PlaybackHub.clearBilibiliMatch(track.id)
+                }
                 player.repeatMode = if (PlaybackHub.mode == PlaybackMode.SingleLoop) {
                     Player.REPEAT_MODE_ONE
                 } else {
                     Player.REPEAT_MODE_OFF
                 }
-                player.setMediaItems(listOf(mediaItemFor(track, resolved.path)), 0, 0L)
+                player.setMediaItems(listOf(mediaItemFor(track, resolved.uri)), 0, 0L)
                 player.prepare()
                 player.play()
                 scheduleNext(index)
@@ -311,7 +471,7 @@ class PlaybackService : MediaSessionService() {
         val gen = generation
         val token = ++nextToken
         Thread {
-            val resolved = runCatching { client.resolveTrack(track.id) }.getOrNull() ?: return@Thread
+            val resolved = resolvePlaybackMedia(client, track) ?: return@Thread
             mainHandler.post {
                 if (gen != generation || token != nextToken) return@post
                 if (PlaybackHub.index != fromIndex || nextQueueIndex != null) return@post
@@ -319,7 +479,7 @@ class PlaybackService : MediaSessionService() {
                 // 丢掉已经播完的历史项，保持列表不无限增长。
                 val current = player.currentMediaItemIndex
                 if (current > 0) player.removeMediaItems(0, current)
-                player.addMediaItem(mediaItemFor(track, resolved.path))
+                player.addMediaItem(mediaItemFor(track, resolved.uri))
                 nextQueueIndex = next
                 nextResolved = resolved
             }
@@ -346,7 +506,14 @@ class PlaybackService : MediaSessionService() {
         nextResolved = null
         PlaybackHub.index = index
         PlaybackHub.preview = resolved?.preview ?: false
-        if (resolved != null) PlaybackHub.rememberQuality(track.id, resolved.quality)
+        if (resolved != null) {
+            PlaybackHub.rememberQuality(track.id, resolved.quality)
+            if (resolved.bilibiliCandidate != null) {
+                PlaybackHub.rememberBilibiliMatch(track.id, resolved.bilibiliCandidate)
+            } else {
+                PlaybackHub.clearBilibiliMatch(track.id)
+            }
+        }
         mainHandler.post {
             if (PlaybackHub.index != index) return@post
             scheduleNext(index)
@@ -475,7 +642,6 @@ class PlaybackService : MediaSessionService() {
         nextToken++
         nextQueueIndex = null
         nextResolved = null
-        PlaybackHub.loading = false
         PlaybackHub.preview = false
 
         PlaybackHub.radioIndex = index
@@ -485,6 +651,50 @@ class PlaybackService : MediaSessionService() {
         PlaybackHub.radioError = null
         RadioRepository.recordLastPlayed(station)
 
+        if (station.isListenbackOnly && station.streamUrl.isBlank()) {
+            startResolvedRadioPlayback(station, generation)
+            return
+        }
+
+        if (!RadioRepository.isStreamUrlLikelyStale(station.streamUrl)) {
+            startResolvedRadioPlayback(station, generation)
+            return
+        }
+
+        // 收藏/历史电台的流地址可能带有过期的 time/key 签名，起播前先刷新后再交给播放器。
+        val expectedGen = generation
+        player.pause()
+        PlaybackHub.loading = true
+        Thread {
+            val resolved = RadioRepository.refreshStationStreamBlocking(station, force = false)
+            mainHandler.post {
+                if (
+                    expectedGen != generation ||
+                    !PlaybackHub.isRadioActive ||
+                    PlaybackHub.radioIndex != index ||
+                    PlaybackHub.activeRadio?.id != station.id
+                ) {
+                    return@post
+                }
+                if (resolved != station) {
+                    if (index in PlaybackHub.radioQueue.indices && PlaybackHub.radioQueue[index].id == resolved.id) {
+                        PlaybackHub.radioQueue = PlaybackHub.radioQueue.toMutableList().apply {
+                            set(index, resolved)
+                        }
+                    }
+                    PlaybackHub.activeRadio = resolved
+                    RadioRepository.recordLastPlayed(resolved)
+                }
+                startResolvedRadioPlayback(resolved, expectedGen)
+            }
+        }.apply { name = "sodam-radio-resolve" }.start()
+    }
+
+    private fun startResolvedRadioPlayback(station: RadioStation, expectedGen: Int) {
+        if (expectedGen != generation || !PlaybackHub.isRadioActive || PlaybackHub.activeProgram != null) {
+            return
+        }
+        PlaybackHub.loading = false
         if (station.streamUrl.isBlank()) {
             player.pause()
             PlaybackHub.radioError = "该频道暂无实时直播，请在节目单中选择回听"
@@ -508,7 +718,7 @@ class PlaybackService : MediaSessionService() {
         player.play()
 
         // 异步同步当前正在直播的具体节目名，并在档期结束跨整点时自动刷新。
-        refreshLiveProgramForStation(station, generation)
+        refreshLiveProgramForStation(station, expectedGen)
     }
 
     private fun playRadioProgram(
@@ -627,7 +837,8 @@ class PlaybackService : MediaSessionService() {
                 buildList {
                     repeat(pages) { addAll(client.recommend(request.first, request.second)) }
                 }
-            }.getOrNull()
+            }.onFailure { AuthSessionMonitor.reportIfAuthExpired(it) }
+                .getOrNull()
             mainHandler.post {
                 PlaybackHub.endAppend()
                 val existing = PlaybackHub.queue.mapTo(HashSet()) { it.id }
@@ -647,16 +858,19 @@ class PlaybackService : MediaSessionService() {
     private fun prefetchAround(index: Int) {
         val client = PlaybackHub.client ?: return
         val queue = PlaybackHub.queue
-        val ids = (index + 2..index + 3).mapNotNull { queue.getOrNull(it)?.id }
+        val ids = (index + 2..index + 3).mapNotNull { idx ->
+            val t = queue.getOrNull(idx) ?: return@mapNotNull null
+            if (shouldUseBilibiliFallback(t)) null else t.id
+        }
         if (ids.isNotEmpty()) client.prefetch(ids)
     }
 
     /** 媒体项带上 trackId，过渡回调据此确认落到的是预解析的那一首。 */
-    private fun mediaItemFor(track: Track, path: String): MediaItem {
+    private fun mediaItemFor(track: Track, uri: Uri): MediaItem {
         val artwork = track.cover.takeIf { it.isNotBlank() }?.let(Uri::parse)
         return MediaItem.Builder()
             .setMediaId(track.id)
-            .setUri(Uri.fromFile(File(path)))
+            .setUri(uri)
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(track.name)

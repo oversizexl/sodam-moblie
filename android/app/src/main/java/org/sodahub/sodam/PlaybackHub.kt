@@ -3,6 +3,7 @@ package org.sodahub.sodam
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
+import org.sodahub.sodam.ui.BilibiliCandidate
 import org.sodahub.sodam.ui.RadioProgram
 import org.sodahub.sodam.ui.RadioStation
 import uniffi.sodam_ffi.SodaClient
@@ -23,6 +24,7 @@ const val CMD_SET_MODE = "org.sodahub.sodam.SET_MODE"
 const val CMD_REFRESH_QUALITY = "org.sodahub.sodam.REFRESH_QUALITY"
 const val CMD_PLAY_RADIO = "org.sodahub.sodam.PLAY_RADIO"
 const val CMD_PLAY_RADIO_PROGRAM = "org.sodahub.sodam.PLAY_RADIO_PROGRAM"
+const val CMD_PLAY_TRACK_WITH_BILIBILI = "org.sodahub.sodam.PLAY_TRACK_WITH_BILIBILI"
 const val ARG_INDEX = "index"
 const val ARG_MODE = "mode"
 const val ARG_PROGRAM_ID = "program_id"
@@ -30,6 +32,8 @@ const val ARG_STREAM_URL = "stream_url"
 const val ARG_TITLE = "title"
 const val ARG_SUBTITLE = "subtitle"
 const val ARG_COVER_URL = "cover_url"
+const val ARG_TRACK_ID = "track_id"
+const val ARG_BVID = "bvid"
 
 /**
  * UI 与 [PlaybackService] 共享的播放状态。
@@ -97,6 +101,26 @@ object PlaybackHub {
         if (quality.isBlank()) return
         qualitiesState.update { it + (trackId to quality) }
     }
+
+    @Volatile
+    var isVipAccount: Boolean = false
+
+    @Volatile
+    var bilibiliFallbackEnabled: Boolean = true
+
+    private val bilibiliMatchedState = MutableStateFlow<Map<String, BilibiliCandidate>>(emptyMap())
+    val bilibiliMatchedFlow: StateFlow<Map<String, BilibiliCandidate>> = bilibiliMatchedState
+
+    fun rememberBilibiliMatch(trackId: String, candidate: BilibiliCandidate) {
+        bilibiliMatchedState.update { it + (trackId to candidate) }
+    }
+
+    fun clearBilibiliMatch(trackId: String) {
+        if (trackId !in bilibiliMatchedState.value) return
+        bilibiliMatchedState.update { it - trackId }
+    }
+
+    fun currentBilibiliMatch(trackId: String): BilibiliCandidate? = bilibiliMatchedState.value[trackId]
 
     /** 服务端提前续拉 / 首页上拉 / 下拉刷新共用的互斥标记。 */
     private val appending = AtomicBoolean(false)
