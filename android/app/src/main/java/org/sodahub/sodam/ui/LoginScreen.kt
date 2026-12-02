@@ -95,11 +95,34 @@ fun LoginScreen(
         val qr = try {
             withContext(Dispatchers.IO) { client.createQr() }
         } catch (e: SodaException) {
-            qrState = QrState.Failed("创建二维码失败：${e.readable()}")
+            qrState = QrState.Failed("创建二维码失败：${e.readable(notifyAuth = false)}")
             return@LaunchedEffect
         }
         qrState = QrState.Waiting(qr, "请用汽水音乐 App 扫码")
         pollQr(client, qr, cookieFile, { qrState = it }, onLoggedIn)
+    }
+
+    val waitingQr = (qrState as? QrState.Waiting)?.qr
+    var qrRemainingSec by remember(waitingQr?.token) {
+        mutableStateOf(computeQrRemainingSeconds(waitingQr?.expireTime ?: 0L))
+    }
+    LaunchedEffect(waitingQr?.token, waitingQr?.expireTime) {
+        val qr = waitingQr ?: return@LaunchedEffect
+        val expireSec = normalizeQrExpireUnixSeconds(qr.expireTime)
+        if (expireSec <= 0L) {
+            qrRemainingSec = null
+            return@LaunchedEffect
+        }
+        while (true) {
+            val left = (expireSec - System.currentTimeMillis() / 1000L).coerceAtLeast(0L)
+            qrRemainingSec = left
+            if (left <= 0L) {
+                delay(1_200L)
+                attempt++
+                break
+            }
+            delay(1_000L)
+        }
     }
 
     Column(
@@ -147,9 +170,21 @@ fun LoginScreen(
 
                     is QrState.Waiting -> {
                         QrImage(s.qr.qrImage, Modifier.size(240.dp).padding(top = 24.dp))
+                        val countdownColor = if (qrRemainingSec != null && (qrRemainingSec ?: Long.MAX_VALUE) <= 30L) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Text(
+                            formatQrCountdownText(qrRemainingSec),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = countdownColor,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(top = 12.dp),
+                        )
                         Text(
                             s.message.ifBlank { "等待扫码…" },
-                            modifier = Modifier.padding(top = 16.dp),
+                            modifier = Modifier.padding(top = 8.dp),
                             textAlign = TextAlign.Center,
                         )
                         TextButton(onClick = { attempt++ }, modifier = Modifier.padding(top = 8.dp)) {
@@ -207,7 +242,7 @@ fun LoginScreen(
                                 withContext(Dispatchers.IO) { writeCookie(cookieFile, cookie) }
                                 onLoggedIn(account)
                             } catch (e: SodaException) {
-                                cookieError = e.readable()
+                                cookieError = e.readable(notifyAuth = false)
                             } finally {
                                 cookieBusy = false
                             }
@@ -242,7 +277,7 @@ private suspend fun pollQr(
         val progress = try {
             withContext(Dispatchers.IO) { client.checkQr(qr.token) }
         } catch (e: SodaException) {
-            emit(QrState.Failed("轮询失败：${e.readable()}"))
+            emit(QrState.Failed("轮询失败：${e.readable(notifyAuth = false)}"))
             return
         }
 
@@ -269,7 +304,7 @@ private suspend fun pollQr(
                 val account = try {
                     withContext(Dispatchers.IO) { client.verifyCookie(progress.cookie) }
                 } catch (e: SodaException) {
-                    emit(QrState.Failed("校验账号失败：${e.readable()}"))
+                    emit(QrState.Failed("校验账号失败：${e.readable(notifyAuth = false)}"))
                     return
                 }
                 withContext(Dispatchers.IO) { writeCookie(cookieFile, progress.cookie) }
@@ -338,4 +373,23 @@ private fun VerifyWebView(url: String, modifier: Modifier = Modifier) {
             if (web.url != url) web.loadUrl(url)
         },
     )
+}
+
+private fun normalizeQrExpireUnixSeconds(raw: Long): Long {
+    if (raw <= 0L) return 0L
+    return if (raw > 1_000_000_000_000L) raw / 1000L else raw
+}
+
+private fun computeQrRemainingSeconds(rawExpireTime: Long): Long? {
+    val expireSec = normalizeQrExpireUnixSeconds(rawExpireTime)
+    if (expireSec <= 0L) return null
+    val nowSec = System.currentTimeMillis() / 1000L
+    return (expireSec - nowSec).coerceAtLeast(0L)
+}
+
+private fun formatQrCountdownText(remainingSec: Long?): String = when {
+    remainingSec == null -> "二维码有效期未知"
+    remainingSec <= 0L -> "二维码已过期，正在自动刷新…"
+    remainingSec >= 60L -> "二维码剩余 ${remainingSec / 60} 分 ${remainingSec % 60} 秒"
+    else -> "二维码剩余 ${remainingSec} 秒"
 }
