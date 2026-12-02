@@ -184,7 +184,7 @@ internal fun writeTheme(path: String, value: String) {
 
 // ---- 主题色 / 界面风格 ----
 
-internal const val DEFAULT_THEME_COLOR = "4c6fff"
+internal const val DEFAULT_THEME_COLOR = "34d6c4"
 internal const val DEFAULT_PALETTE_STYLE = "tonal"
 internal const val UI_STYLE_CLEAN = "clean"
 internal const val UI_STYLE_MATERIAL = "material"
@@ -672,6 +672,83 @@ internal fun writeIgnoredUpdateVersion(path: String, versionTag: String) {
         File(path).apply {
             parentFile?.mkdirs()
             writeText(versionTag.trim())
+        }
+    }
+}
+
+// ---- 调试模式 / 日志 / Bilibili 兜底 / 单曲歌词偏移 ----
+
+private fun readFlagFile(path: String, default: Boolean): Boolean =
+    when (runCatching { File(path).takeIf { it.isFile }?.readText()?.trim() }.getOrNull()) {
+        "1", "true" -> true
+        "0", "false" -> false
+        else -> default
+    }
+
+private fun writeFlagFile(path: String, enabled: Boolean) {
+    runCatching {
+        File(path).apply {
+            parentFile?.mkdirs()
+            writeText(if (enabled) "1" else "0")
+        }
+    }
+}
+
+internal fun readDebugMode(path: String): Boolean = readFlagFile(path, default = false)
+
+internal fun writeDebugMode(path: String, enabled: Boolean) = writeFlagFile(path, enabled)
+
+internal fun readDebugLogging(path: String): Boolean = readFlagFile(path, default = false)
+
+internal fun writeDebugLogging(path: String, enabled: Boolean) = writeFlagFile(path, enabled)
+
+internal fun readMockNonVip(path: String): Boolean = readFlagFile(path, default = false)
+
+internal fun writeMockNonVip(path: String, enabled: Boolean) = writeFlagFile(path, enabled)
+
+internal fun readBilibiliFallbackEnabled(path: String): Boolean = readFlagFile(path, default = true)
+
+internal fun writeBilibiliFallbackEnabled(path: String, enabled: Boolean) = writeFlagFile(path, enabled)
+
+internal fun readBilibiliCookie(path: String): String =
+    runCatching { File(path).takeIf { it.isFile }?.readText()?.trim().orEmpty() }.getOrDefault("")
+
+internal fun writeBilibiliCookie(path: String, cookie: String) {
+    val clean = cookie.trim()
+    runCatching {
+        val f = File(path)
+        if (clean.isEmpty()) {
+            f.delete()
+        } else {
+            f.parentFile?.mkdirs()
+            f.writeText(clean)
+        }
+    }
+}
+
+internal fun readAllLyricOffsets(path: String): Map<String, Long> {
+    val raw = runCatching { File(path).takeIf { it.isFile }?.readText()?.trim() }.getOrNull().orEmpty()
+    if (raw.isEmpty()) return emptyMap()
+    return runCatching {
+        val obj = JSONObject(raw)
+        buildMap {
+            obj.keys().forEach { key ->
+                val v = obj.optLong(key, 0L)
+                if (v != 0L) put(key, v)
+            }
+        }
+    }.getOrDefault(emptyMap())
+}
+
+internal fun writeAllLyricOffsets(path: String, offsets: Map<String, Long>) {
+    runCatching {
+        val obj = JSONObject()
+        offsets.forEach { (k, v) ->
+            if (v != 0L) obj.put(k, v)
+        }
+        File(path).apply {
+            parentFile?.mkdirs()
+            writeText(obj.toString())
         }
     }
 }

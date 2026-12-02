@@ -62,6 +62,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -71,6 +72,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -146,6 +148,7 @@ internal fun PlayerHomeScreen(
     positionMs: State<Long>,
     durationMs: State<Long>,
     qualities: Map<String, String>,
+    bilibiliMatches: Map<String, BilibiliCandidate> = emptyMap(),
     preview: Boolean,
     playMode: PlaybackMode,
     loading: Boolean,
@@ -172,6 +175,7 @@ internal fun PlayerHomeScreen(
     onOpenAlbumForTrack: (Track) -> Unit = {},
     onOpenArtistForTrack: (Track) -> Unit = {},
     onOpenSettings: () -> Unit = {},
+    onSwitchBilibiliCandidate: (Track, BilibiliCandidate) -> Unit = { _, _ -> },
     onStartSleepTimer: (Int) -> Unit,
     onCancelSleepTimer: () -> Unit,
     needsLogin: Boolean,
@@ -183,6 +187,36 @@ internal fun PlayerHomeScreen(
     var showMore by remember { mutableStateOf(false) }
     var showScenes by remember { mutableStateOf(false) }
     var viewerUrl by remember { mutableStateOf<String?>(null) }
+    var candidateSheetTrack by remember { mutableStateOf<Track?>(null) }
+    var candidateItems by remember { mutableStateOf<List<BilibiliCandidate>>(emptyList()) }
+    var candidateLoading by remember { mutableStateOf(false) }
+    var candidateError by remember { mutableStateOf("") }
+    val lyricOffsets by LyricsCache.offsetsFlow.collectAsState()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    fun openBilibiliCandidates(target: Track, forceRefresh: Boolean = false) {
+        candidateSheetTrack = target
+        candidateError = ""
+        val cached = if (!forceRefresh) BilibiliAudioRepository.getCachedCandidates(target.id) else emptyList()
+        if (cached.isNotEmpty()) {
+            candidateItems = cached
+            candidateLoading = false
+            return
+        }
+        candidateItems = emptyList()
+        candidateLoading = true
+        scope.launch {
+            val found = withContext(Dispatchers.IO) {
+                BilibiliAudioRepository.searchCandidatesBlocking(target, force = forceRefresh)
+            }
+            candidateLoading = false
+            candidateItems = found
+            if (found.isEmpty()) {
+                candidateError = "未在 Bilibili 搜到可用候选，可在设置中配置 B站 Cookie 后重试"
+            }
+        }
+    }
     var downloadToast by remember { mutableStateOf("") }
     val queueSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val moreSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -195,8 +229,6 @@ internal fun PlayerHomeScreen(
     var pendingSelect by remember { mutableStateOf<Int?>(null) }
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val resumed = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
     LaunchedEffect(downloadToast) {
         if (downloadToast.isNotEmpty()) {
@@ -495,7 +527,9 @@ internal fun PlayerHomeScreen(
                         ) { page ->
                             val track = queue.getOrNull(page) ?: return@VerticalPager
                             val isCurrent = track.id == currentTrackId
-                            val lyrics = rememberLyrics(client, track.id)
+                            val biliMatch = bilibiliMatches[track.id]
+                            val trackLyricOffsetMs = lyricOffsets[track.id] ?: 0L
+                            val lyrics = rememberLyrics(client, track.id, biliMatch)
                             val activePosition = if (isCurrent) positionMs else null
                             val lyricsPager = rememberPagerState(pageCount = { 2 })
 
@@ -559,6 +593,8 @@ internal fun PlayerHomeScreen(
                                                 isCurrent = isCurrent,
                                                 quality = qualities[track.id].orEmpty(),
                                                 preview = isCurrent && preview,
+                                                bilibiliCandidate = biliMatch,
+                                                lyricOffsetMs = trackLyricOffsetMs,
                                                 lyrics = lyrics,
                                                 positionMs = activePosition,
                                                 onSeek = onSeek,
@@ -566,11 +602,13 @@ internal fun PlayerHomeScreen(
                                                 onClickTitle = { onOpenAlbumForTrack(track) },
                                                 onClickArtist = { onOpenArtistForTrack(track) },
                                                 onClickQuality = onOpenSettings,
+                                                onOpenBilibiliPicker = { openBilibiliCandidates(track) },
                                                 onDownloadFeedback = { downloadToast = it },
                                             )
                                         } else {
                                             FullLyricsPane(
                                                 lyrics = lyrics,
+                                                lyricOffsetMs = trackLyricOffsetMs,
                                                 positionMs = activePosition,
                                                 clickable = isCurrent,
                                                 onSeek = onSeek,
@@ -710,6 +748,211 @@ internal fun PlayerHomeScreen(
                         onStart = onStartSleepTimer,
                         onCancel = onCancelSleepTimer,
                     )
+
+                    val moreTrack = queue.getOrNull(currentIndex) ?: queue.getOrNull(pagerState.settledPage)
+                    if (moreTrack != null) {
+                        val moreOffsetMs = lyricOffsets[moreTrack.id] ?: 0L
+                        val fromBiliLyrics = LyricsCache.getEntry(moreTrack.id)?.fromBilibili == true
+                        Spacer(Modifier.height(14.dp))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                        Spacer(Modifier.height(14.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            SectionLabel(
+                                title = "歌词时间偏移",
+                                subtitle = if (fromBiliLyrics) {
+                                    "当前：B站字幕 · ${formatLyricOffsetLabel(moreOffsetMs)}"
+                                } else {
+                                    "当前：${formatLyricOffsetLabel(moreOffsetMs)}"
+                                },
+                            )
+                            if (moreOffsetMs != 0L) {
+                                TextButton(
+                                    onClick = { LyricsCache.resetOffsetMs(moreTrack.id) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text("归零")
+                                }
+                            }
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        ) {
+                            SelectablePill(
+                                label = "-0.5s",
+                                selected = false,
+                                onClick = { LyricsCache.adjustOffsetMs(moreTrack.id, -500L) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            SelectablePill(
+                                label = "-0.1s",
+                                selected = false,
+                                onClick = { LyricsCache.adjustOffsetMs(moreTrack.id, -100L) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            SelectablePill(
+                                label = "+0.1s",
+                                selected = false,
+                                onClick = { LyricsCache.adjustOffsetMs(moreTrack.id, 100L) },
+                                modifier = Modifier.weight(1f),
+                            )
+                            SelectablePill(
+                                label = "+0.5s",
+                                selected = false,
+                                onClick = { LyricsCache.adjustOffsetMs(moreTrack.id, 500L) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    if (moreTrack != null && (moreTrack.vip || bilibiliMatches.containsKey(moreTrack.id))) {
+                        Spacer(Modifier.height(14.dp))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedButton(
+                            onClick = {
+                                showMore = false
+                                openBilibiliCandidates(moreTrack)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("切换 B站搜索结果 / 替代音源")
+                        }
+                    }
+                }
+            }
+        }
+
+        val pickerTrack = candidateSheetTrack
+        if (pickerTrack != null) {
+            val activeBvid = bilibiliMatches[pickerTrack.id]?.bvid
+            ModalBottomSheet(
+                onDismissRequest = { candidateSheetTrack = null },
+                shape = sheetShape,
+                containerColor = MaterialTheme.colorScheme.surface,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "切换 Bilibili 音源",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            )
+                            Text(
+                                text = "${pickerTrack.name} · ${pickerTrack.artist}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(
+                            enabled = !candidateLoading,
+                            onClick = { openBilibiliCandidates(pickerTrack, forceRefresh = true) },
+                        ) {
+                            Text("刷新搜索")
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+
+                    when {
+                        candidateLoading -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(180.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator()
+                            }
+                        }
+
+                        candidateError.isNotEmpty() -> {
+                            Text(
+                                text = candidateError,
+                                color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+
+                        else -> {
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 380.dp),
+                                contentPadding = PaddingValues(bottom = 20.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                itemsIndexed(candidateItems, key = { idx, item -> "${item.bvid}_$idx" }) { _, item ->
+                                    val selected = item.bvid == activeBvid
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(
+                                                if (selected) {
+                                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                                                } else {
+                                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                                                },
+                                            )
+                                            .clickable {
+                                                candidateSheetTrack = null
+                                                onSwitchBilibiliCandidate(pickerTrack, item)
+                                            }
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(Modifier.weight(1f).padding(end = 10.dp)) {
+                                            Text(
+                                                text = item.title,
+                                                style = MaterialTheme.typography.bodyMedium.copy(
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                ),
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                },
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            val dur = if (item.durationSec > 0L) formatDuration(item.durationSec * 1000L) else "--:--"
+                                            Text(
+                                                text = "${item.author.ifBlank { "UP主" }} · $dur · ${item.bvid}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(top = 3.dp),
+                                            )
+                                        }
+                                        if (selected) {
+                                            InfoBadge("使用中", MaterialTheme.colorScheme.primary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1249,6 +1492,8 @@ private fun SongInfoPage(
     isCurrent: Boolean,
     quality: String,
     preview: Boolean,
+    bilibiliCandidate: BilibiliCandidate?,
+    lyricOffsetMs: Long,
     lyrics: LyricsState,
     positionMs: State<Long>?,
     onSeek: (Long) -> Unit,
@@ -1256,6 +1501,7 @@ private fun SongInfoPage(
     onClickTitle: () -> Unit,
     onClickArtist: () -> Unit,
     onClickQuality: () -> Unit,
+    onOpenBilibiliPicker: () -> Unit,
     onDownloadFeedback: (String) -> Unit,
 ) {
     val qualityLabel = quality.substringBefore(" · 已缓存")
@@ -1373,7 +1619,19 @@ private fun SongInfoPage(
             modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp),
         ) {
             if (track.vip) InfoBadge("VIP", Color(0xFFFFB300))
-            if (preview) InfoBadge("试听", MaterialTheme.colorScheme.error)
+            if (bilibiliCandidate != null) {
+                InfoBadge(
+                    text = "B站音源 · 换源",
+                    color = MaterialTheme.colorScheme.secondary,
+                    onClick = onOpenBilibiliPicker,
+                )
+            } else if (preview) {
+                InfoBadge(
+                    text = if (track.vip) "试听 · B站" else "试听",
+                    color = MaterialTheme.colorScheme.error,
+                    onClick = if (track.vip) onOpenBilibiliPicker else null,
+                )
+            }
             if (qualityLabel.isNotBlank()) {
                 InfoBadge(
                     text = qualityLabel,
@@ -1381,14 +1639,15 @@ private fun SongInfoPage(
                     onClick = onClickQuality,
                 )
             }
-            if (showCache) InfoBadge("已缓存", MaterialTheme.colorScheme.tertiary)
+            if (showCache && bilibiliCandidate == null) InfoBadge("已缓存", MaterialTheme.colorScheme.tertiary)
         }
 
         LyricWindow(
             lyrics = lyrics,
+            lyricOffsetMs = lyricOffsetMs,
             positionMs = positionMs,
             clickable = isCurrent,
-            onLineClick = onSeek,
+            onLineClick = { targetMs -> onSeek((targetMs - lyricOffsetMs).coerceAtLeast(0L)) },
             modifier = Modifier.fillMaxWidth().height(102.dp).padding(vertical = 2.dp),
         )
     }
@@ -1398,14 +1657,15 @@ private fun SongInfoPage(
 @Composable
 private fun FullLyricsPane(
     lyrics: LyricsState,
+    lyricOffsetMs: Long,
     positionMs: State<Long>?,
     clickable: Boolean,
     onSeek: (Long) -> Unit,
     onBackToCover: () -> Unit,
 ) {
-    val activeIndex by remember(lyrics, positionMs) {
+    val activeIndex by remember(lyrics, positionMs, lyricOffsetMs) {
         derivedStateOf {
-            val position = positionMs?.value ?: return@derivedStateOf -1
+            val position = (positionMs?.value ?: return@derivedStateOf -1) + lyricOffsetMs
             lyrics.lines.indexOfLast { it.startMs <= position }
         }
     }
@@ -1458,7 +1718,9 @@ private fun FullLyricsPane(
                                     .fillMaxWidth()
                                     .onGloballyPositioned { heights[index] = it.size.height }
                                     .clip(RoundedCornerShape(14.dp))
-                                    .clickable(enabled = clickable) { onSeek(line.startMs) }
+                                    .clickable(enabled = clickable) {
+                                        onSeek((line.startMs - lyricOffsetMs).coerceAtLeast(0L))
+                                    }
                                     .padding(horizontal = 10.dp, vertical = 7.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -1546,14 +1808,15 @@ private fun InfoBadge(
 @Composable
 private fun LyricWindow(
     lyrics: LyricsState,
+    lyricOffsetMs: Long,
     positionMs: State<Long>?,
     clickable: Boolean,
     onLineClick: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val activeIndex by remember(lyrics, positionMs) {
+    val activeIndex by remember(lyrics, positionMs, lyricOffsetMs) {
         derivedStateOf {
-            val position = positionMs?.value ?: return@derivedStateOf -1
+            val position = (positionMs?.value ?: return@derivedStateOf -1) + lyricOffsetMs
             lyrics.lines.indexOfLast { it.startMs <= position }
         }
     }
