@@ -384,13 +384,16 @@ internal fun RadioScreen(
     }
 
     LaunchedEffect(Unit) {
+        RadioRepository.init(context)
         RadioRepository.ensureFiltersLoaded()
+        // 未构建过全量 32 省电台索引时，进入 FM 电台列表即在后台异步拉取匹配，不必等到打开搜索时才开始等。
+        RadioRepository.ensureNationalSearchIndexAsync()
     }
 
-    // 打开搜索框时自动预热全量 32 省电台索引，无需先选省市也能跨省搜到各地台（如邯郸）
+    // 若此前首次异步索引因网络中断未完成，展开搜索框时可再触发一次补拉（已缓存时会直接跳过）
     LaunchedEffect(searchExpanded) {
         if (searchExpanded) {
-            RadioRepository.ensureNationalSearchIndex()
+            RadioRepository.ensureNationalSearchIndexAsync()
         }
     }
 
@@ -433,13 +436,14 @@ internal fun RadioScreen(
         if (filterTab == RadioFilterTab.Favorites) {
             loading = false
             errorMsg = ""
+            RadioRepository.refreshStaleFavorites()
         } else {
             reloadRemote()
         }
     }
 
     val baseStations = when (filterTab) {
-        RadioFilterTab.Favorites -> favorites
+        RadioFilterTab.Favorites -> favorites.toList()
         RadioFilterTab.All, RadioFilterTab.Listenback -> remoteStations
     }
 

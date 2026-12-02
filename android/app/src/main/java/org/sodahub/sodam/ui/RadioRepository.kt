@@ -1,6 +1,8 @@
 package org.sodahub.sodam.ui
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -12,6 +14,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -75,6 +78,8 @@ internal object RadioRepository {
     private const val SIGN_KEY = "f0fc4c668392f9f9a447e48584c214ee"
     private const val BASE_URL = "https://ytmsout.radio.cn"
     private const val STATION_CACHE_TTL_MS = 5 * 60_000L
+    private const val STREAM_URL_MAX_AGE_MS = 30 * 60_000L
+    private val STREAM_TIME_PARAM_REGEX = Regex("""(?:^|[?&])time=([0-9a-fA-F]+)""")
 
     private data class CachedStationList(
         val items: List<RadioStation>,
@@ -117,6 +122,7 @@ internal object RadioRepository {
     var savedSearchQuery: String = ""
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val initMutex = Mutex()
     @Volatile
     private var initialized = false
@@ -231,6 +237,10 @@ internal object RadioRepository {
     }
 
     suspend fun ensureFiltersLoaded() = withContext(Dispatchers.IO) {
+        ensureFiltersLoadedSync()
+    }
+
+    private fun ensureFiltersLoadedSync() {
         if (categories.isEmpty()) {
             runCatching { apiGet("/web/appCategory/list/all") }.onSuccess { json ->
                 val arr = json.optJSONArray("data") ?: JSONArray()
@@ -261,6 +271,17 @@ internal object RadioRepository {
         }
     }
 
+    fun isStreamUrlLikelyStale(
+        streamUrl: String,
+        maxAgeMs: Long = STREAM_URL_MAX_AGE_MS,
+    ): Boolean {
+        if (streamUrl.isBlank()) return true
+        val match = STREAM_TIME_PARAM_REGEX.find(streamUrl) ?: return false
+        val tsSec = match.groupValues[1].toLongOrNull(16) ?: return false
+        val ageMs = System.currentTimeMillis() - tsSec * 1000L
+        return ageMs > maxAgeMs
+    }
+
     fun peekCachedBroadcasts(categoryId: String, provinceCode: String): List<RadioStation>? {
         val entry = broadcastsCache["$categoryId|$provinceCode"] ?: return null
         if (System.currentTimeMillis() - entry.fetchedAtMs > STATION_CACHE_TTL_MS) return null
@@ -279,10 +300,24 @@ internal object RadioRepository {
         provinceLabel: String = "",
         force: Boolean = false,
     ): Result<List<RadioStation>> = withContext(Dispatchers.IO) {
+        fetchBroadcastsSync(
+            categoryId = categoryId,
+            provinceCode = provinceCode,
+            provinceLabel = provinceLabel,
+            force = force,
+        )
+    }
+
+    private fun fetchBroadcastsSync(
+        categoryId: String,
+        provinceCode: String,
+        provinceLabel: String = "",
+        force: Boolean = false,
+    ): Result<List<RadioStation>> {
         if (!force) {
-            peekCachedBroadcasts(categoryId, provinceCode)?.let { return@withContext Result.success(it) }
+            peekCachedBroadcasts(categoryId, provinceCode)?.let { return Result.success(it) }
         }
-        runCatching {
+        return runCatching {
             val res = apiGet(
                 path = "/web/appBroadcast/list",
                 params = mapOf(
@@ -296,10 +331,160 @@ internal object RadioRepository {
             if (categoryId == "0" && provinceCode == "0" && list.isNotEmpty()) {
                 allBroadcastCache = list
                 if (featuredStations.isEmpty()) featuredStations = list.take(10)
-                mergeFavoriteMetadata(list)
+            }
+            if (list.isNotEmpty()) {
+                applyFreshStationsToState(list)
             }
             list
         }
+    }
+
+    private fun resolveProvinceCandidates(station: RadioStation): List<RadioProvince> {
+        val label = station.provinceName.trim()
+        val matched = if (label.isNotBlank()) {
+            provinces.firstOrNull {
+                it.code != "0" && (it.name == label || label.contains(it.name) || it.name.contains(label))
+            }
+        } else {
+            null
+        }
+        return buildList {
+            if (matched != null) add(matched)
+            add(RadioProvince("0", ""))
+            if (lastProvinceCode.isNotBlank() && lastProvinceCode != "0" && matched?.code != lastProvinceCode) {
+                provinces.firstOrNull { it.code == lastProvinceCode }?.let { add(it) }
+            }
+        }.distinctBy { it.code }
+    }
+
+    private fun mergeResolvedStation(original: RadioStation, fresh: RadioStation): RadioStation {
+        val mergedProvince = fresh.provinceName.ifBlank { original.provinceName }
+        return if (mergedProvince == fresh.provinceName) fresh else fresh.copy(provinceName = mergedProvince)
+    }
+
+    /**
+     * 同步刷新单个电台的最新直播流地址。
+     * 收藏 / 最近播放 / 本地索引中保存的 `streamUrl` 含有服务端时效签名（`time=<hex>&key=...`），
+     * 过期后会返回 HTTP 403；起播前或遇到播放错误时通过所属地区台表刷新签名即可恢复播放。
+     */
+    fun refreshStationStreamBlocking(station: RadioStation, force: Boolean = false): RadioStation {
+        if (!force && !isStreamUrlLikelyStale(station.streamUrl)) {
+            return station
+        }
+        if (!force) {
+            val nowMs = System.currentTimeMillis()
+            for (entry in broadcastsCache.values) {
+                if (nowMs - entry.fetchedAtMs > STATION_CACHE_TTL_MS) continue
+                val cachedFresh = entry.items.firstOrNull {
+                    it.id == station.id && it.streamUrl.isNotBlank() && !isStreamUrlLikelyStale(it.streamUrl)
+                }
+                if (cachedFresh != null) {
+                    val resolved = mergeResolvedStation(station, cachedFresh)
+                    applyFreshStationsToState(listOf(resolved))
+                    return resolved
+                }
+            }
+        }
+
+        ensureFiltersLoadedSync()
+        val triedCodes = HashSet<String>()
+        val primaryCandidates = resolveProvinceCandidates(station)
+        for (prov in primaryCandidates) {
+            triedCodes.add(prov.code)
+            val list = fetchBroadcastsSync(
+                categoryId = "0",
+                provinceCode = prov.code,
+                provinceLabel = if (prov.code == "0") "" else prov.name,
+                force = force,
+            ).getOrNull().orEmpty()
+            val hit = list.firstOrNull { it.id == station.id && it.streamUrl.isNotBlank() }
+            if (hit != null) {
+                return mergeResolvedStation(station, hit)
+            }
+        }
+
+        // 若本地记录缺失所属省份且不在央广列表中，兜底并发扫描剩余省市台表定位最新流地址。
+        val remaining = provinces.filter { it.code != "0" && triedCodes.add(it.code) }
+        if (remaining.isNotEmpty()) {
+            val found = runBlocking {
+                val gate = Semaphore(6)
+                coroutineScope {
+                    remaining.map { prov ->
+                        async(Dispatchers.IO) {
+                            val list = gate.withPermit {
+                                fetchBroadcastsSync(
+                                    categoryId = "0",
+                                    provinceCode = prov.code,
+                                    provinceLabel = prov.name,
+                                    force = force,
+                                ).getOrNull().orEmpty()
+                            }
+                            list.firstOrNull { it.id == station.id && it.streamUrl.isNotBlank() }
+                        }
+                    }.awaitAll().firstOrNull { it != null }
+                }
+            }
+            if (found != null) {
+                return mergeResolvedStation(station, found)
+            }
+        }
+        return station
+    }
+
+    /** 刷新收藏列表中流地址为空或签名可能已过期的电台元数据。 */
+    suspend fun refreshStaleFavorites() = withContext(Dispatchers.IO) {
+        val snapshot = favorites.toList()
+        val staleList = snapshot.filter { !it.isListenbackOnly && isStreamUrlLikelyStale(it.streamUrl) }
+        if (staleList.isEmpty()) return@withContext
+
+        ensureFiltersLoadedSync()
+        val targetProvinces = staleList
+            .flatMap { resolveProvinceCandidates(it) }
+            .distinctBy { it.code }
+
+        val gate = Semaphore(4)
+        val fetchedIds = coroutineScope {
+            targetProvinces.map { prov ->
+                async {
+                    gate.withPermit {
+                        fetchBroadcastsSync(
+                            categoryId = "0",
+                            provinceCode = prov.code,
+                            provinceLabel = if (prov.code == "0") "" else prov.name,
+                            force = true,
+                        ).getOrNull().orEmpty()
+                            .filter { it.streamUrl.isNotBlank() }
+                            .map { it.id }
+                    }
+                }
+            }.awaitAll().flatten().toHashSet()
+        }
+
+        // 对仍未命中（通常为无省份记录的地方台）执行单台兜底解析。
+        val unresolved = staleList.filter { it.id !in fetchedIds }
+        for (fav in unresolved) {
+            refreshStationStreamBlocking(fav, force = true)
+        }
+    }
+
+    /**
+     * 在仓库独立作用域后台异步构建全国 32 省市电台索引：
+     * 进入 FM 电台列表时即可触发，不阻塞首屏列表展示，也不会在用户切往播放页时被 UI 协程取消。
+     */
+    fun ensureNationalSearchIndexAsync(force: Boolean = false) {
+        if (indexingInProgress) return
+        if (!force && hasFreshNationalIndex()) return
+        ioScope.launch {
+            ensureNationalSearchIndex(force = force)
+        }
+    }
+
+    private fun hasFreshNationalIndex(): Boolean {
+        if (allStationsIndex.size <= 50) return false
+        val indexFile = allIndexFile ?: return true
+        if (!indexFile.isFile) return false
+        val ageMs = System.currentTimeMillis() - indexFile.lastModified()
+        return ageMs < 24 * 60 * 60 * 1000L
     }
 
     /**
@@ -308,14 +493,7 @@ internal object RadioRepository {
      */
     suspend fun ensureNationalSearchIndex(force: Boolean = false) = withContext(Dispatchers.IO) {
         if (indexingInProgress) return@withContext
-        val indexFile = allIndexFile
-        if (!force && allStationsIndex.size > 50) return@withContext
-        if (!force && indexFile != null && indexFile.isFile) {
-            val ageMs = System.currentTimeMillis() - indexFile.lastModified()
-            if (ageMs < 24 * 60 * 60 * 1000L && allStationsIndex.size > 50) {
-                return@withContext
-            }
-        }
+        if (!force && hasFreshNationalIndex()) return@withContext
 
         indexingInProgress = true
         try {
@@ -537,19 +715,54 @@ internal object RadioRepository {
         return if (hasStream) "正在直播" else "回听"
     }
 
-    private fun mergeFavoriteMetadata(freshList: List<RadioStation>) {
-        if (favorites.isEmpty()) return
+    private fun applyFreshStationsToState(freshList: List<RadioStation>) {
+        if (freshList.isEmpty()) return
         val freshById = freshList.associateBy { it.id }
-        var changed = false
-        for (i in favorites.indices) {
-            val fav = favorites[i]
-            val fresh = freshById[fav.id] ?: continue
-            if (fresh != fav) {
-                favorites[i] = fresh
-                changed = true
+        val updateOnMain = {
+            var favChanged = false
+            for (i in favorites.indices) {
+                val fav = favorites[i]
+                val fresh = freshById[fav.id] ?: continue
+                val merged = mergeResolvedStation(fav, fresh)
+                if (merged != fav) {
+                    favorites[i] = merged
+                    favChanged = true
+                }
+            }
+            if (favChanged) saveFavoritesToDisk()
+
+            val currentLast = lastStation
+            if (currentLast != null) {
+                freshById[currentLast.id]?.let { fresh ->
+                    val merged = mergeResolvedStation(currentLast, fresh)
+                    if (merged != currentLast) {
+                        recordLastPlayed(merged)
+                    }
+                }
+            }
+
+            if (allStationsIndex.isNotEmpty()) {
+                var idxChanged = false
+                val updatedIndex = allStationsIndex.map { existing ->
+                    val fresh = freshById[existing.id] ?: return@map existing
+                    val merged = mergeResolvedStation(existing, fresh)
+                    if (merged != existing) {
+                        idxChanged = true
+                        merged
+                    } else {
+                        existing
+                    }
+                }
+                if (idxChanged) {
+                    allStationsIndex = updatedIndex
+                }
             }
         }
-        if (changed) saveFavoritesToDisk()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            updateOnMain()
+        } else {
+            mainHandler.post(updateOnMain)
+        }
     }
 
     private fun apiGet(path: String, params: Map<String, String> = emptyMap()): JSONObject {

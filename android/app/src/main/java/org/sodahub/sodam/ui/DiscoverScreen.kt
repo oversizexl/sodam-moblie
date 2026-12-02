@@ -326,15 +326,15 @@ internal fun DiscoverScreen(
         }
     }
 
-    // 登录态就绪后独立并发加载“我的歌单”与“推荐歌单”，互不锁死。
-    LaunchedEffect(sessionReady, state.playlistsLoaded) {
-        if (sessionReady && !state.playlistsLoaded && !state.playlistsBusy) {
+    // 登录态就绪后独立并发加载“我的歌单”与“推荐歌单”，互不锁死；未登录时只展示登录引导。
+    LaunchedEffect(sessionReady, needsLogin, state.playlistsLoaded) {
+        if (sessionReady && !needsLogin && !state.playlistsLoaded && !state.playlistsBusy) {
             loadPlaylists()
         }
     }
 
-    LaunchedEffect(sessionReady, state.recommendedLoaded) {
-        if (sessionReady && !state.recommendedLoaded && !state.recommendedBusy) {
+    LaunchedEffect(sessionReady, needsLogin, state.recommendedLoaded) {
+        if (sessionReady && !needsLogin && !state.recommendedLoaded && !state.recommendedBusy) {
             loadRecommended()
         }
     }
