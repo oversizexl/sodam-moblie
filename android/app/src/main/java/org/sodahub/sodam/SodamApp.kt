@@ -42,6 +42,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -94,12 +98,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.sodahub.sodam.ui.AboutScreen
+import org.sodahub.sodam.ui.AuthSessionMonitor
+import org.sodahub.sodam.ui.BilibiliAudioRepository
 import org.sodahub.sodam.ui.CachedAudio
+import org.sodahub.sodam.ui.DebugLogger
+import org.sodahub.sodam.ui.DebugScreen
 import org.sodahub.sodam.ui.DiscoverScreen
 import org.sodahub.sodam.ui.DiscoverState
 import org.sodahub.sodam.ui.HOME_RECOMMEND
 import org.sodahub.sodam.ui.LikedTracks
 import org.sodahub.sodam.ui.LoginScreen
+import org.sodahub.sodam.ui.LyricsCache
+import org.sodahub.sodam.ui.isSessionExpiredError
 import org.sodahub.sodam.ui.PlayerBar
 import org.sodahub.sodam.ui.PlayerHomeScreen
 import org.sodahub.sodam.ui.RadioPlayerBar
@@ -110,7 +120,9 @@ import org.sodahub.sodam.ui.RadioScreen
 import org.sodahub.sodam.ui.RadioStation
 import org.sodahub.sodam.ui.ReleaseCheckResult
 import org.sodahub.sodam.ui.SearchScreen
+import org.sodahub.sodam.ui.SettingsDetailScreen
 import org.sodahub.sodam.ui.SettingsScreen
+import org.sodahub.sodam.ui.SettingsSection
 import org.sodahub.sodam.ui.SodamTheme
 import org.sodahub.sodam.ui.StartupUpdateDialog
 import org.sodahub.sodam.ui.ThemeScreen
@@ -130,13 +142,18 @@ import org.sodahub.sodam.ui.nextMode
 import org.sodahub.sodam.ui.openUrlInBrowser
 import org.sodahub.sodam.ui.paletteStyleLabel
 import org.sodahub.sodam.ui.readBackdropAlpha
+import org.sodahub.sodam.ui.readBilibiliCookie
+import org.sodahub.sodam.ui.readBilibiliFallbackEnabled
 import org.sodahub.sodam.ui.readCacheLimit
 import org.sodahub.sodam.ui.readCookie
+import org.sodahub.sodam.ui.readDebugLogging
+import org.sodahub.sodam.ui.readDebugMode
 import org.sodahub.sodam.ui.readGuideDebug
 import org.sodahub.sodam.ui.readGuideSeen
 import org.sodahub.sodam.ui.readHapticLevel
 import org.sodahub.sodam.ui.readHomeQueue
 import org.sodahub.sodam.ui.readIgnoredUpdateVersion
+import org.sodahub.sodam.ui.readMockNonVip
 import org.sodahub.sodam.ui.readPageCount
 import org.sodahub.sodam.ui.readPlayButtonStyle
 import org.sodahub.sodam.ui.readPlayMode
@@ -152,11 +169,16 @@ import org.sodahub.sodam.ui.themeColorLabel
 import org.sodahub.sodam.ui.themeLabel
 import org.sodahub.sodam.ui.uiStyleLabel
 import org.sodahub.sodam.ui.writeBackdropAlpha
+import org.sodahub.sodam.ui.writeBilibiliCookie
+import org.sodahub.sodam.ui.writeBilibiliFallbackEnabled
+import org.sodahub.sodam.ui.writeDebugLogging
+import org.sodahub.sodam.ui.writeDebugMode
 import org.sodahub.sodam.ui.writeGuideDebug
 import org.sodahub.sodam.ui.writeGuideSeen
 import org.sodahub.sodam.ui.writeHapticLevel
 import org.sodahub.sodam.ui.writeHomeQueue
 import org.sodahub.sodam.ui.writeIgnoredUpdateVersion
+import org.sodahub.sodam.ui.writeMockNonVip
 import org.sodahub.sodam.ui.writePageCount
 import org.sodahub.sodam.ui.writePlayButtonStyle
 import org.sodahub.sodam.ui.writePlayMode
@@ -179,6 +201,7 @@ private enum class RootTab(val label: String) {
     Home("首页"),
     Discover("发现"),
     Settings("设置"),
+    Debug("调试"),
 }
 
 private sealed interface RootPage {
@@ -186,6 +209,7 @@ private sealed interface RootPage {
     data object Login : RootPage
     data object Theme : RootPage
     data object About : RootPage
+    data class SettingDetail(val section: SettingsSection) : RootPage
     data object Radio : RootPage
     data class RadioPlayer(val fromRadioList: Boolean = false) : RootPage
     data object Search : RootPage
@@ -222,6 +246,12 @@ fun SodamApp(
     playButtonStyleFile: String,
     updateProxyFile: String,
     ignoredUpdateFile: String,
+    debugModeFile: String,
+    debugLoggingFile: String,
+    debugMockNonVipFile: String,
+    bilibiliFallbackFile: String,
+    bilibiliCookieFile: String,
+    lyricOffsetsFile: String,
 ) {
     var themeMode by remember { mutableStateOf(readTheme(themeFile)) }
     var themeColor by remember { mutableStateOf(readThemeColor(themeColorFile)) }
@@ -231,6 +261,19 @@ fun SodamApp(
     var backdropAlpha by remember { mutableFloatStateOf(readBackdropAlpha(backdropAlphaFile)) }
     var playButtonStyle by remember { mutableStateOf(readPlayButtonStyle(playButtonStyleFile)) }
     var updateProxy by remember { mutableStateOf(readUpdateProxy(updateProxyFile)) }
+    var debugMode by remember { mutableStateOf(readDebugMode(debugModeFile)) }
+    var debugLogging by remember { mutableStateOf(readDebugLogging(debugLoggingFile)) }
+    var mockNonVip by remember { mutableStateOf(readMockNonVip(debugMockNonVipFile)) }
+    var bilibiliFallbackEnabled by remember {
+        val enabled = readBilibiliFallbackEnabled(bilibiliFallbackFile)
+        PlaybackHub.bilibiliFallbackEnabled = enabled
+        mutableStateOf(enabled)
+    }
+    var bilibiliCookieConfigured by remember {
+        val ck = readBilibiliCookie(bilibiliCookieFile)
+        BilibiliAudioRepository.setCustomCookie(ck)
+        mutableStateOf(ck.isNotBlank())
+    }
 
     SodamTheme(themeMode, themeColor, paletteStyle, uiStyle) {
         var client by remember { mutableStateOf<SodaClient?>(null) }
@@ -255,6 +298,7 @@ fun SodamApp(
         val durationState = remember { mutableLongStateOf(0L) }
         val currentIndex by PlaybackHub.indexFlow.collectAsState()
         val qualities by PlaybackHub.qualitiesFlow.collectAsState()
+        val bilibiliMatches by PlaybackHub.bilibiliMatchedFlow.collectAsState()
         val currentPreview by PlaybackHub.previewFlow.collectAsState()
         val loading by PlaybackHub.loadingFlow.collectAsState()
         val activeRadio by PlaybackHub.activeRadioFlow.collectAsState()
@@ -288,8 +332,17 @@ fun SodamApp(
         var updateDownloadProgress by remember { mutableFloatStateOf(-1f) }
         var updateDownloadedApk by remember { mutableStateOf<java.io.File?>(null) }
         var updateDownloadError by remember { mutableStateOf("") }
+        var sessionExpiredPrompt by remember { mutableStateOf<String?>(null) }
+        var authPromptShown by remember { mutableStateOf(false) }
 
         val context = LocalContext.current
+        LaunchedEffect(Unit) {
+            DebugLogger.init(context, debugLogging)
+            LyricsCache.initOffsets(lyricOffsetsFile)
+        }
+        LaunchedEffect(account, debugMode, mockNonVip) {
+            PlaybackHub.isVipAccount = (account?.vip == true) && !(debugMode && mockNonVip)
+        }
         @Suppress("DEPRECATION")
         val appVersion = remember(context) {
             runCatching {
@@ -396,19 +449,30 @@ fun SodamApp(
                 hasSession = saved != null
                 if (saved != null) {
                     try {
-                        account = withContext(Dispatchers.IO) { created.verifyCookie(saved) }
+                        val verified = withContext(Dispatchers.IO) { created.verifyCookie(saved) }
+                        account = verified
+                        PlaybackHub.isVipAccount = verified.vip && !(debugMode && mockNonVip)
                         hasSession = true
-                    } catch (e: SodaException.Auth) {
-                        // 服务端明确判定登录态无效（1000016/1000006）：清掉本机凭据。
-                        withContext(Dispatchers.IO) {
-                            runCatching { created.logout() }
-                            clearCookie(cookieFile)
+                        DebugLogger.i("Session", "冷启动校验 Cookie 成功 (vip=${verified.vip})")
+                    } catch (e: SodaException) {
+                        if (e.isSessionExpiredError()) {
+                            // 服务端明确判定登录态无效（1000016 / 1000006 / 7/need login / HTTP 401）：清掉本机凭据并提示重登。
+                            withContext(Dispatchers.IO) {
+                                runCatching { created.logout() }
+                                clearCookie(cookieFile)
+                            }
+                            account = null
+                            hasSession = false
+                            AuthSessionMonitor.reportAuthExpired(e.readable(notifyAuth = false))
                         }
-                        hasSession = false
-                    } catch (e: Exception) {
-                        // 网络抖动、签名器临时 5xx、超时：保留 cookie，本次按已有登录态继续，
+                        // 其余情况（网络抖动、签名器临时 5xx、超时）：保留 cookie，本次按已有登录态继续，
                         // 下次启动再校验。临时故障绝不能当登出，否则推荐/发现页会一起拉不出来。
+                    } catch (e: Exception) {
+                        // 网络或底层临时异常：保留 cookie，下次启动再校验。
                     }
+                }
+                if (!hasSession) {
+                    homeRefreshing = false
                 }
                 sessionReady = true
                 launch { LikedTracks.reload() }
@@ -489,6 +553,41 @@ fun SodamApp(
             PlaybackHub.pagesPerFetch = pageCount
         }
 
+        // 被动监听全链路鉴权失效事件（1000016、7/need login、HTTP 401、缺 Cookie 等）
+        LaunchedEffect(Unit) {
+            AuthSessionMonitor.expiredFlow.collect { reason ->
+                val detail = reason ?: return@collect
+                AuthSessionMonitor.consume()
+                if (page == RootPage.Login) return@collect
+                val hadLocalCookie = hasSession || withContext(Dispatchers.IO) { readCookie(cookieFile) != null }
+                if (hadLocalCookie) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { client?.logout() }
+                        clearCookie(cookieFile)
+                    }
+                    account = null
+                    hasSession = false
+                    LikedTracks.attach(null)
+                    discoverState.recommendedLoaded = false
+                    discoverState.playlistsLoaded = false
+                }
+                val isServerExpiredCode = detail.contains("1000016") ||
+                    detail.contains("1000006") ||
+                    detail.contains("401") ||
+                    detail.contains("need login", ignoreCase = true) ||
+                    detail.contains("错误码 7") ||
+                    detail.contains("7：") ||
+                    detail.contains("登录已失效") ||
+                    detail.contains("登录态已失效") ||
+                    detail.contains("登录态已过期")
+                if ((hadLocalCookie || isServerExpiredCode) && !authPromptShown) {
+                    authPromptShown = true
+                    sessionExpiredPrompt = detail
+                    homeStatus = detail
+                }
+            }
+        }
+
         LaunchedEffect(sleepDeadline) {
             val deadline = sleepDeadline
             if (deadline == null) {
@@ -529,7 +628,7 @@ fun SodamApp(
                 homeStatus = "播放器还在连接，请稍后再点"
                 return
             }
-            if (station.streamUrl.isBlank()) {
+            if (station.streamUrl.isBlank() && station.isListenbackOnly) {
                 PlaybackHub.radioIndex = index
                 PlaybackHub.activeRadio = station
                 PlaybackHub.activeProgram = null
@@ -590,8 +689,9 @@ fun SodamApp(
                         // 续拉进来的新歌同样异步预取前几首。
                         active.prefetch(fresh.take(3).map { it.id })
                     }
-                } catch (_: SodaException) {
-                    // 拉取失败就保持原队列，下次滑到末尾再试。
+                } catch (e: SodaException) {
+                    // 若鉴权失效触发全局重登提示；普通网络错误保持原队列，下次滑到末尾再试。
+                    AuthSessionMonitor.reportIfAuthExpired(e)
                 } finally {
                     PlaybackHub.endAppend()
                 }
@@ -652,12 +752,21 @@ fun SodamApp(
                         currentSceneName = text
                         savedScene = SavedScene(sceneModeId, subQueueType, text)
                         writeSavedScene(sceneFile, sceneModeId, subQueueType, text)
-                        if (!PlaybackHub.isRadioActive && (!keepBootstrap || PlaybackHub.index < 0)) {
+                        val willAutoPlayFirst = !PlaybackHub.isRadioActive && (!keepBootstrap || PlaybackHub.index < 0)
+                        if (willAutoPlayFirst) {
                             autoPlayPending = true
                         }
                         bootstrapActive = false
-                        // 场景歌曲同样先异步预取前几首。
-                        val upcoming = fresh.take(3).map { it.id }
+                        // 场景歌曲同样先异步预取后续几首；若首曲即将直接起播，则跳过首曲避免与起播并发竞争。
+                        val prefetchCandidates = if (willAutoPlayFirst && base.isEmpty()) {
+                            fresh.drop(1)
+                        } else {
+                            fresh
+                        }
+                        val upcoming = prefetchCandidates
+                            .filterNot { PlaybackHub.bilibiliFallbackEnabled && it.vip && !PlaybackHub.isVipAccount }
+                            .take(3)
+                            .map { it.id }
                         if (upcoming.isNotEmpty()) active.prefetch(upcoming)
                     }
                 } catch (e: SodaException) {
@@ -682,8 +791,8 @@ fun SodamApp(
         fun refreshHome(active: SodaClient, background: Boolean = false) {
             if (!background && homeRefreshing) return
             if (!PlaybackHub.beginAppend()) {
-                // 冷启动预占的加载态不能让并发占用卡住不放。
-                if (background) {
+                // 若当前并非由其他刷新占用，只收起后台预占态，避免干扰正在进行的前台登录后首刷。
+                if (background && !homeRefreshing) {
                     homeRefreshing = false
                     homeReady = true
                 }
@@ -716,12 +825,21 @@ fun SodamApp(
                         currentSceneName = null
                         savedScene = null
                         clearSavedScene(sceneFile)
-                        if (!PlaybackHub.isRadioActive && PlaybackHub.index < 0) {
+                        val willAutoPlayFirst = !PlaybackHub.isRadioActive && PlaybackHub.index < 0
+                        if (willAutoPlayFirst) {
                             autoPlayPending = true
                         }
                         bootstrapActive = false
-                        // 推荐一到就异步预取前几首：滑过去时直接命中缓存，不必现下载等十几秒。
-                        val upcoming = fresh.take(3).map { it.id }
+                        // 推荐到达后预取后续几首；若即将起播首曲则跳过首曲本身，避免后台预取占用首曲文件锁。
+                        val prefetchCandidates = if (willAutoPlayFirst && base.isEmpty()) {
+                            fresh.drop(1)
+                        } else {
+                            fresh
+                        }
+                        val upcoming = prefetchCandidates
+                            .filterNot { PlaybackHub.bilibiliFallbackEnabled && it.vip && !PlaybackHub.isVipAccount }
+                            .take(3)
+                            .map { it.id }
                         if (upcoming.isNotEmpty()) active.prefetch(upcoming)
                         homeStatus = "推荐 ${PlaybackHub.queue.size} 首"
                     }
@@ -876,9 +994,15 @@ fun SodamApp(
                     cookieFile = cookieFile,
                     onLoggedIn = { info ->
                         account = info
+                        PlaybackHub.isVipAccount = info.vip && !(debugMode && mockNonVip)
                         hasSession = true
+                        authPromptShown = false
+                        sessionExpiredPrompt = null
+                        DebugLogger.i("Session", "账号登录成功 (vip=${info.vip})")
                         page = RootPage.Main
                         tab = RootTab.Home
+                        homeReady = false
+                        homeRefreshing = false
                         // 登录后重置发现页“已加载”标记，让推荐歌单重新拉取。
                         discoverState.recommendedLoaded = false
                         discoverState.playlistsLoaded = false
@@ -918,9 +1042,61 @@ fun SodamApp(
                 RootPage.About -> AboutScreen(
                     appVersion = appVersion,
                     updateProxy = updateProxy,
+                    debugMode = debugMode,
+                    onUnlockDebugMode = {
+                        debugMode = true
+                        writeDebugMode(debugModeFile, true)
+                    },
                     onUpdateProxyChange = { next ->
                         updateProxy = next
                         writeUpdateProxy(updateProxyFile, next)
+                    },
+                    onBack = { page = RootPage.Main },
+                )
+
+                is RootPage.SettingDetail -> SettingsDetailScreen(
+                    section = currentPage.section,
+                    client = active,
+                    qualityFile = qualityFile,
+                    cacheLimitFile = cacheLimitFile,
+                    pageCount = pageCount,
+                    bilibiliFallbackEnabled = bilibiliFallbackEnabled,
+                    bilibiliCookieConfigured = bilibiliCookieConfigured,
+                    backdropAlpha = backdropAlpha,
+                    hapticLevel = hapticLevel,
+                    playButtonStyle = playButtonStyle,
+                    onQualityChanged = {
+                        controller?.sendCustomCommand(
+                            SessionCommand(CMD_REFRESH_QUALITY, Bundle.EMPTY),
+                            Bundle.EMPTY,
+                        )
+                    },
+                    onPageCountChange = { pages ->
+                        pageCount = pages
+                        writePageCount(pagesFile, pages)
+                    },
+                    onBilibiliFallbackChange = { enabled ->
+                        bilibiliFallbackEnabled = enabled
+                        PlaybackHub.bilibiliFallbackEnabled = enabled
+                        writeBilibiliFallbackEnabled(bilibiliFallbackFile, enabled)
+                    },
+                    onReadBilibiliCookie = { readBilibiliCookie(bilibiliCookieFile) },
+                    onSaveBilibiliCookie = { raw ->
+                        writeBilibiliCookie(bilibiliCookieFile, raw)
+                        BilibiliAudioRepository.setCustomCookie(raw)
+                        bilibiliCookieConfigured = raw.isNotBlank()
+                    },
+                    onBackdropAlphaChange = { a ->
+                        backdropAlpha = a
+                        writeBackdropAlpha(backdropAlphaFile, a)
+                    },
+                    onHapticLevelChange = { lvl ->
+                        hapticLevel = lvl
+                        writeHapticLevel(hapticFile, lvl)
+                    },
+                    onPlayButtonStyleChange = { style ->
+                        playButtonStyle = style
+                        writePlayButtonStyle(playButtonStyleFile, style)
                     },
                     onBack = { page = RootPage.Main },
                 )
@@ -1083,6 +1259,7 @@ fun SodamApp(
                                     positionMs = if (isRadioActive) zeroPositionState else positionState,
                                     durationMs = if (isRadioActive) zeroDurationState else durationState,
                                     qualities = qualities,
+                                    bilibiliMatches = bilibiliMatches,
                                     preview = currentPreview,
                                     playMode = playMode,
                                     loading = loading,
@@ -1132,6 +1309,21 @@ fun SodamApp(
                                     onOpenAlbumForTrack = { t -> page = RootPage.TrackAlbumLookup(t) },
                                     onOpenArtistForTrack = { t -> page = RootPage.TrackArtistLookup(t) },
                                     onOpenSettings = { tab = RootTab.Settings },
+                                    onSwitchBilibiliCandidate = { targetTrack, candidate ->
+                                        PlaybackHub.rememberBilibiliMatch(targetTrack.id, candidate)
+                                        val ctl = controller
+                                        if (ctl == null) {
+                                            homeStatus = "播放器还在连接，请稍后再试"
+                                        } else {
+                                            ctl.sendCustomCommand(
+                                                SessionCommand(CMD_PLAY_TRACK_WITH_BILIBILI, Bundle.EMPTY),
+                                                Bundle().apply {
+                                                    putString(ARG_TRACK_ID, targetTrack.id)
+                                                    putString(ARG_BVID, candidate.bvid)
+                                                },
+                                            )
+                                        }
+                                    },
                                     onStartSleepTimer = { minutes ->
                                         val total = minutes.coerceAtLeast(1) * 60_000L
                                         sleepRemainingMs = total
@@ -1170,47 +1362,65 @@ fun SodamApp(
 
                                 RootTab.Settings -> SettingsScreen(
                                     client = active,
-                                    account = account,
+                                    account = account?.let { if (debugMode && mockNonVip) it.copy(vip = false) else it },
                                     qualityFile = qualityFile,
                                     cacheLimitFile = cacheLimitFile,
                                     pageCount = pageCount,
                                     themeSummary = "${themeLabel(themeMode)} · ${uiStyleLabel(uiStyle)} · ${themeColorLabel(themeColor)} · ${paletteStyleLabel(paletteStyle)}",
-                                    guideDebug = guideDebug,
+                                    bilibiliFallbackEnabled = bilibiliFallbackEnabled,
+                                    bilibiliCookieConfigured = bilibiliCookieConfigured,
                                     backdropAlpha = backdropAlpha,
                                     hapticLevel = hapticLevel,
                                     playButtonStyle = playButtonStyle,
                                     appVersion = appVersion,
                                     bottomInset = subPageBottomInset,
-                                    onBackdropAlphaChange = { a ->
-                                        backdropAlpha = a
-                                        writeBackdropAlpha(backdropAlphaFile, a)
+                                    onOpenSection = { section -> page = RootPage.SettingDetail(section) },
+                                    onOpenLogin = { page = RootPage.Login },
+                                    onOpenTheme = { page = RootPage.Theme },
+                                    onOpenAbout = { page = RootPage.About },
+                                    onLogout = { logout(active) },
+                                )
+
+                                RootTab.Debug -> DebugScreen(
+                                    client = active,
+                                    cookieFile = cookieFile,
+                                    guideDebug = guideDebug,
+                                    loggingEnabled = debugLogging,
+                                    mockNonVip = mockNonVip,
+                                    bottomInset = subPageBottomInset,
+                                    onGuideDebugChange = { enabled ->
+                                        guideDebug = enabled
+                                        writeGuideDebug(guideDebugFile, enabled)
                                     },
-                                    onHapticLevelChange = { lvl ->
-                                        hapticLevel = lvl
-                                        writeHapticLevel(hapticFile, lvl)
+                                    onLoggingEnabledChange = { enabled ->
+                                        debugLogging = enabled
+                                        DebugLogger.setLoggingEnabled(enabled)
+                                        writeDebugLogging(debugLoggingFile, enabled)
                                     },
-                                    onPlayButtonStyleChange = { style ->
-                                        playButtonStyle = style
-                                        writePlayButtonStyle(playButtonStyleFile, style)
-                                    },
-                                    onQualityChanged = {
+                                    onMockNonVipChange = { enabled ->
+                                        mockNonVip = enabled
+                                        writeMockNonVip(debugMockNonVipFile, enabled)
+                                        PlaybackHub.isVipAccount = (account?.vip == true) && !(debugMode && enabled)
+                                        DebugLogger.i("Debug", "测试非 VIP 开关已${if (enabled) "开启（前端模拟非 VIP）" else "关闭"}")
                                         controller?.sendCustomCommand(
                                             SessionCommand(CMD_REFRESH_QUALITY, Bundle.EMPTY),
                                             Bundle.EMPTY,
                                         )
                                     },
-                                    onPageCountChange = { pages ->
-                                        pageCount = pages
-                                        writePageCount(pagesFile, pages)
+                                    onDisableDebugMode = {
+                                        debugMode = false
+                                        writeDebugMode(debugModeFile, false)
+                                        if (mockNonVip) {
+                                            mockNonVip = false
+                                            writeMockNonVip(debugMockNonVipFile, false)
+                                            PlaybackHub.isVipAccount = account?.vip == true
+                                            controller?.sendCustomCommand(
+                                                SessionCommand(CMD_REFRESH_QUALITY, Bundle.EMPTY),
+                                                Bundle.EMPTY,
+                                            )
+                                        }
+                                        if (tab == RootTab.Debug) tab = RootTab.Settings
                                     },
-                                    onOpenLogin = { page = RootPage.Login },
-                                    onOpenTheme = { page = RootPage.Theme },
-                                    onOpenAbout = { page = RootPage.About },
-                                    onGuideDebugChange = { enabled ->
-                                        guideDebug = enabled
-                                        writeGuideDebug(guideDebugFile, enabled)
-                                    },
-                                    onLogout = { logout(active) },
                                 )
                             }
                         }
@@ -1274,15 +1484,22 @@ fun SodamApp(
                                     onOpen = { tab = RootTab.Home },
                                 )
                             }
+                            val navTabs = if (debugMode) {
+                                RootTab.entries
+                            } else {
+                                listOf(RootTab.Home, RootTab.Discover, RootTab.Settings)
+                            }
                             if (isCleanMode) {
                                 FloatingCleanNavBar(
                                     current = tab,
+                                    tabs = navTabs,
                                     onSelect = { tab = it },
                                     modifier = Modifier.padding(horizontal = 28.dp, vertical = 10.dp),
                                 )
                             } else {
                                 MaterialFixedNavBar(
                                     current = tab,
+                                    tabs = navTabs,
                                     transparent = (tab == RootTab.Home),
                                     onSelect = { tab = it },
                                 )
@@ -1382,6 +1599,32 @@ fun SodamApp(
                                 },
                             )
                         }
+
+                        val expiredNotice = sessionExpiredPrompt
+                        if (expiredNotice != null && page != RootPage.Login) {
+                            AlertDialog(
+                                onDismissRequest = { sessionExpiredPrompt = null },
+                                title = { Text("登录已失效") },
+                                text = {
+                                    Text("$expiredNotice\n请重新登录后继续同步推荐歌单、个人喜欢及完整曲库。")
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = {
+                                            sessionExpiredPrompt = null
+                                            page = RootPage.Login
+                                        },
+                                    ) {
+                                        Text("重新登录")
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { sessionExpiredPrompt = null }) {
+                                        Text("稍后再说")
+                                    }
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -1395,12 +1638,46 @@ fun SodamApp(
  * - 支持直接点击，以及按下/长按左右拖动手指连续滑动高亮游标并切换页面（带震动反馈）。
  */
 @Composable
+private fun NavTabIcon(
+    tabItem: RootTab,
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    when (tabItem) {
+        RootTab.Home -> Icon(
+            painter = painterResource(R.drawable.ic_home),
+            contentDescription = tabItem.label,
+            modifier = modifier,
+            tint = tint,
+        )
+        RootTab.Discover -> Icon(
+            painter = painterResource(R.drawable.ic_discover),
+            contentDescription = tabItem.label,
+            modifier = modifier,
+            tint = tint,
+        )
+        RootTab.Settings -> Icon(
+            painter = painterResource(R.drawable.ic_settings),
+            contentDescription = tabItem.label,
+            modifier = modifier,
+            tint = tint,
+        )
+        RootTab.Debug -> Icon(
+            imageVector = Icons.Filled.Build,
+            contentDescription = tabItem.label,
+            modifier = modifier,
+            tint = tint,
+        )
+    }
+}
+
+@Composable
 private fun FloatingCleanNavBar(
     current: RootTab,
+    tabs: List<RootTab>,
     onSelect: (RootTab) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val tabs = RootTab.entries
     val selectedIndex = tabs.indexOf(current).coerceAtLeast(0)
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -1517,11 +1794,6 @@ private fun FloatingCleanNavBar(
             Row(modifier = Modifier.fillMaxSize()) {
                 tabs.forEach { tabItem ->
                     val selected = current == tabItem
-                    val iconRes = when (tabItem) {
-                        RootTab.Home -> R.drawable.ic_home
-                        RootTab.Discover -> R.drawable.ic_discover
-                        RootTab.Settings -> R.drawable.ic_settings
-                    }
                     val tint by animateColorAsState(
                         targetValue = if (selected) {
                             MaterialTheme.colorScheme.primary
@@ -1537,11 +1809,10 @@ private fun FloatingCleanNavBar(
                         verticalArrangement = Arrangement.Center,
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Icon(
-                            painter = painterResource(iconRes),
-                            contentDescription = tabItem.label,
-                            modifier = Modifier.size(20.dp),
+                        NavTabIcon(
+                            tabItem = tabItem,
                             tint = tint,
+                            modifier = Modifier.size(20.dp),
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
@@ -1566,6 +1837,7 @@ private fun FloatingCleanNavBar(
 @Composable
 private fun MaterialFixedNavBar(
     current: RootTab,
+    tabs: List<RootTab>,
     transparent: Boolean = false,
     onSelect: (RootTab) -> Unit,
 ) {
@@ -1577,20 +1849,20 @@ private fun MaterialFixedNavBar(
         },
         tonalElevation = if (transparent) 0.dp else 6.dp,
     ) {
-        RootTab.entries.forEach { tabItem ->
+        tabs.forEach { tabItem ->
             val selected = current == tabItem
-            val iconRes = when (tabItem) {
-                RootTab.Home -> R.drawable.ic_home
-                RootTab.Discover -> R.drawable.ic_discover
-                RootTab.Settings -> R.drawable.ic_settings
-            }
             NavigationBarItem(
                 selected = selected,
                 onClick = { onSelect(tabItem) },
                 icon = {
-                    Icon(
-                        painter = painterResource(iconRes),
-                        contentDescription = tabItem.label,
+                    val iconTint = if (selected) {
+                        MaterialTheme.colorScheme.onSecondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    NavTabIcon(
+                        tabItem = tabItem,
+                        tint = iconTint,
                         modifier = Modifier.size(22.dp),
                     )
                 },

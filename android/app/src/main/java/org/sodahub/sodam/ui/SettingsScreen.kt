@@ -1,6 +1,7 @@
 package org.sodahub.sodam.ui
 
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -34,6 +36,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
@@ -41,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -66,7 +70,16 @@ import kotlinx.coroutines.withContext
 import uniffi.sodam_ffi.AccountInfo
 import uniffi.sodam_ffi.SodaClient
 
-@OptIn(ExperimentalLayoutApi::class)
+enum class SettingsSection(val title: String) {
+    AudioAndFeed("音频与刷新"),
+    DownloadAndCache("下载与缓存"),
+    AppearanceAndHaptic("外观与交互"),
+    BilibiliFallback("Bilibili 音源兜底"),
+}
+
+/**
+ * 一级「设置」Tab：只展示账户卡片与精简后的分类标题入口，具体调整全部收进对应二级页面。
+ */
 @Composable
 fun SettingsScreen(
     client: SodaClient,
@@ -75,28 +88,322 @@ fun SettingsScreen(
     cacheLimitFile: String,
     pageCount: Int,
     themeSummary: String,
-    guideDebug: Boolean,
+    bilibiliFallbackEnabled: Boolean = true,
+    bilibiliCookieConfigured: Boolean = false,
     backdropAlpha: Float = DEFAULT_BACKDROP_ALPHA,
     hapticLevel: HapticLevel = HapticLevel.Light,
     playButtonStyle: PlayButtonStyle = DEFAULT_PLAY_BUTTON_STYLE,
     appVersion: String = "0.1.0",
     bottomInset: Dp = 96.dp,
-    onBackdropAlphaChange: (Float) -> Unit = {},
-    onHapticLevelChange: (HapticLevel) -> Unit = {},
-    onPlayButtonStyleChange: (PlayButtonStyle) -> Unit = {},
-    onQualityChanged: () -> Unit = {},
-    onPageCountChange: (Int) -> Unit,
+    onOpenSection: (SettingsSection) -> Unit = {},
     onOpenLogin: () -> Unit,
     onOpenTheme: () -> Unit,
     onOpenAbout: () -> Unit = {},
-    onGuideDebugChange: (Boolean) -> Unit,
     onLogout: () -> Unit,
+) {
+    var cacheUsed by remember { mutableLongStateOf(0L) }
+    val qualityTier = remember(qualityFile) { readQuality(qualityFile) }
+    val qualityLabel = remember(qualityTier) {
+        QUALITY_OPTIONS.firstOrNull { it.first == qualityTier }?.second ?: "流畅"
+    }
+    val cacheLimit = remember(cacheLimitFile) { readCacheLimit(cacheLimitFile) }
+    val customDir = TrackDownloader.customDirUri
+
+    LaunchedEffect(Unit) {
+        cacheUsed = withContext(Dispatchers.IO) { client.cacheSizeBytes() }
+    }
+
+    val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp),
+    ) {
+        ScreenHeader("设置")
+
+        Spacer(Modifier.height(4.dp))
+
+        // 1. 个人账户卡片
+        AccountIslandCard(
+            account = account,
+            onOpenLogin = onOpenLogin,
+            onLogout = onLogout,
+        )
+
+        Spacer(Modifier.height(18.dp))
+
+        // 2. 播放与内容
+        SectionLabel("播放与内容")
+        IslandCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
+            IslandNavRow(
+                title = "音频与刷新",
+                subtitle = "$qualityLabel · 每次刷新加载 $pageCount 页",
+                onClick = { onOpenSection(SettingsSection.AudioAndFeed) },
+            )
+            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = dividerColor)
+            IslandNavRow(
+                title = "Bilibili 音源兜底",
+                subtitle = buildString {
+                    append(if (bilibiliFallbackEnabled) "已开启" else "已关闭")
+                    append(" · ")
+                    append(if (bilibiliCookieConfigured) "已配置 B站 Cookie" else "免登录模式")
+                },
+                onClick = { onOpenSection(SettingsSection.BilibiliFallback) },
+            )
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        // 3. 存储与个性化
+        SectionLabel("存储与个性化")
+        IslandCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
+            IslandNavRow(
+                title = "下载与缓存",
+                subtitle = "已用 ${formatBytes(cacheUsed)} / ${formatBytes(cacheLimit)} · ${
+                    if (customDir.isNullOrBlank()) "默认下载目录" else "自定义下载目录"
+                }",
+                onClick = { onOpenSection(SettingsSection.DownloadAndCache) },
+            )
+            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = dividerColor)
+            IslandNavRow(
+                title = "主题与界面风格",
+                subtitle = themeSummary,
+                onClick = onOpenTheme,
+            )
+            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = dividerColor)
+            IslandNavRow(
+                title = "外观与交互",
+                subtitle = "流光 ${
+                    if (backdropAlpha <= 0.01f) "关闭" else "${(backdropAlpha * 100).toInt()}%"
+                } · ${playButtonStyle.label} · ${hapticLevel.label}触感",
+                onClick = { onOpenSection(SettingsSection.AppearanceAndHaptic) },
+            )
+        }
+
+        Spacer(Modifier.height(18.dp))
+
+        // 4. 关于与更新
+        SectionLabel("其他")
+        IslandCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
+            IslandNavRow(
+                title = "关于 SodaM Mobile",
+                subtitle = "当前版本 v${appVersion.removePrefix("v")} · 仓库地址、检查更新与代理",
+                onClick = onOpenAbout,
+            )
+        }
+
+        Spacer(Modifier.height(bottomInset))
+    }
+}
+
+/**
+ * 二级设置详情页：根据 [section] 展示对应分类的完整设置项。
+ */
+@Composable
+fun SettingsDetailScreen(
+    section: SettingsSection,
+    client: SodaClient,
+    qualityFile: String,
+    cacheLimitFile: String,
+    pageCount: Int,
+    bilibiliFallbackEnabled: Boolean,
+    bilibiliCookieConfigured: Boolean,
+    backdropAlpha: Float,
+    hapticLevel: HapticLevel,
+    playButtonStyle: PlayButtonStyle,
+    onQualityChanged: () -> Unit,
+    onPageCountChange: (Int) -> Unit,
+    onBilibiliFallbackChange: (Boolean) -> Unit,
+    onReadBilibiliCookie: () -> String,
+    onSaveBilibiliCookie: (String) -> Unit,
+    onBackdropAlphaChange: (Float) -> Unit,
+    onHapticLevelChange: (HapticLevel) -> Unit,
+    onPlayButtonStyleChange: (PlayButtonStyle) -> Unit,
+    onBack: () -> Unit,
+) {
+    BackHandler(onBack = onBack)
+
+    var status by remember { mutableStateOf("") }
+    LaunchedEffect(status) {
+        if (status.isNotEmpty()) {
+            delay(2_800)
+            status = ""
+        }
+    }
+    LaunchedEffect(Unit) {
+        TrackDownloader.events.collect { status = it }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+        ) {
+            ScreenHeader(section.title, onBack = onBack)
+
+            Spacer(Modifier.height(6.dp))
+
+            when (section) {
+                SettingsSection.AudioAndFeed -> AudioAndFeedDetail(
+                    client = client,
+                    qualityFile = qualityFile,
+                    pageCount = pageCount,
+                    onQualityChanged = onQualityChanged,
+                    onPageCountChange = onPageCountChange,
+                    onStatus = { status = it },
+                )
+
+                SettingsSection.DownloadAndCache -> DownloadAndCacheDetail(
+                    client = client,
+                    cacheLimitFile = cacheLimitFile,
+                    onStatus = { status = it },
+                )
+
+                SettingsSection.AppearanceAndHaptic -> AppearanceAndHapticDetail(
+                    backdropAlpha = backdropAlpha,
+                    hapticLevel = hapticLevel,
+                    playButtonStyle = playButtonStyle,
+                    onBackdropAlphaChange = onBackdropAlphaChange,
+                    onHapticLevelChange = onHapticLevelChange,
+                    onPlayButtonStyleChange = onPlayButtonStyleChange,
+                    onStatus = { status = it },
+                )
+
+                SettingsSection.BilibiliFallback -> BilibiliFallbackDetail(
+                    bilibiliFallbackEnabled = bilibiliFallbackEnabled,
+                    bilibiliCookieConfigured = bilibiliCookieConfigured,
+                    onBilibiliFallbackChange = onBilibiliFallbackChange,
+                    onReadBilibiliCookie = onReadBilibiliCookie,
+                    onSaveBilibiliCookie = onSaveBilibiliCookie,
+                    onStatus = { status = it },
+                )
+            }
+
+            Spacer(Modifier.height(28.dp))
+        }
+
+        FloatingStatusPill(
+            message = status,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 16.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AudioAndFeedDetail(
+    client: SodaClient,
+    qualityFile: String,
+    pageCount: Int,
+    onQualityChanged: () -> Unit,
+    onPageCountChange: (Int) -> Unit,
+    onStatus: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var quality by remember { mutableStateOf(readQuality(qualityFile)) }
+
+    SectionLabel("播放音质", subtitle = "切换后下一首立即生效")
+    IslandCard {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            QUALITY_OPTIONS.forEach { (tier, label) ->
+                SelectablePill(
+                    label = label,
+                    selected = quality == tier,
+                    onClick = {
+                        quality = tier
+                        writeQuality(qualityFile, tier)
+                        scope.launch {
+                            withContext(Dispatchers.IO) { client.setQualityPreference(tier) }
+                            onQualityChanged()
+                            onStatus("音质已切换为：$label（立即生效）")
+                        }
+                    },
+                )
+            }
+        }
+        val hint = QUALITY_HINTS[quality].orEmpty()
+        if (hint.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+
+    Spacer(Modifier.height(18.dp))
+
+    SectionLabel("推荐加载", subtitle = "控制每次推荐/续播拉取的数量")
+    IslandCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(
+                    text = "首页每次刷新加载",
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                )
+                Text(
+                    text = "单页 $TRACKS_PER_PAGE 首，每次约加载 ${pageCount * TRACKS_PER_PAGE} 首",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            StepperControl(
+                valueText = "$pageCount 页",
+                canDecrease = pageCount > 1,
+                canIncrease = pageCount < MAX_PAGE_COUNT,
+                onDecrease = {
+                    val next = (pageCount - 1).coerceAtLeast(1)
+                    onPageCountChange(next)
+                    onStatus("已设为每次加载 $next 页（约 ${next * TRACKS_PER_PAGE} 首）")
+                },
+                onIncrease = {
+                    val next = (pageCount + 1).coerceAtMost(MAX_PAGE_COUNT)
+                    onPageCountChange(next)
+                    onStatus("已设为每次加载 $next 页（约 ${next * TRACKS_PER_PAGE} 首）")
+                },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DownloadAndCacheDetail(
+    client: SodaClient,
+    cacheLimitFile: String,
+    onStatus: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var quality by remember { mutableStateOf(readQuality(qualityFile)) }
-    var cacheLimit by remember { mutableStateOf(readCacheLimit(cacheLimitFile)) }
-    var cacheUsed by remember { mutableStateOf(0L) }
+    var cacheLimit by remember { mutableLongStateOf(readCacheLimit(cacheLimitFile)) }
+    var cacheUsed by remember { mutableLongStateOf(0L) }
     var cacheBusy by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
     val isPresetLimit = remember(cacheLimit) { CACHE_LIMITS.any { it.first == cacheLimit } }
@@ -105,7 +412,6 @@ fun SettingsScreen(
         mutableStateOf(if (isPresetLimit) "" else (cacheLimit / (1024 * 1024)).toString())
     }
     var cacheError by remember { mutableStateOf("") }
-    var status by remember { mutableStateOf("") }
 
     val dirPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree(),
@@ -114,7 +420,7 @@ fun SettingsScreen(
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             runCatching { context.contentResolver.takePersistableUriPermission(uri, flags) }
             TrackDownloader.updateCustomDir(uri.toString())
-            status = "下载目录已更新"
+            onStatus("下载目录已更新")
         }
     }
 
@@ -122,7 +428,6 @@ fun SettingsScreen(
         cacheUsed = withContext(Dispatchers.IO) { client.cacheSizeBytes() }
     }
 
-    // 档位/自定义改动后立刻生效，不用等重启。
     LaunchedEffect(cacheLimit) {
         withContext(Dispatchers.IO) { client.setCacheLimit(cacheLimit) }
     }
@@ -134,540 +439,462 @@ fun SettingsScreen(
         }
     }
 
-    LaunchedEffect(status) {
-        if (status.isNotEmpty()) {
-            delay(3_000)
-            status = ""
+    val customDir = TrackDownloader.customDirUri
+    SectionLabel("歌曲下载", subtitle = "导出解密音频至本地目录")
+    IslandCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
+        IslandNavRow(
+            title = "下载保存位置",
+            subtitle = formatDownloadDirLabel(customDir),
+            onClick = { dirPickerLauncher.launch(null) },
+        )
+        if (!customDir.isNullOrBlank()) {
+            HorizontalDivider(
+                modifier = Modifier.padding(vertical = 6.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "已使用自定义文件夹",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                SelectablePill(
+                    label = "恢复默认",
+                    selected = false,
+                    onClick = {
+                        TrackDownloader.updateCustomDir(null)
+                        onStatus("已恢复默认下载目录 (Music/Sodam)")
+                    },
+                )
+            }
         }
     }
 
-    LaunchedEffect(Unit) {
-        TrackDownloader.events.collect { status = it }
+    Spacer(Modifier.height(18.dp))
+
+    val usageRatio = if (cacheLimit > 0L) {
+        (cacheUsed.toFloat() / cacheLimit.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
     }
+    val animatedRatio by animateFloatAsState(targetValue = usageRatio, label = "cache_ratio")
+    val barColor by animateColorAsState(
+        targetValue = if (usageRatio >= 0.85f) {
+            MaterialTheme.colorScheme.error
+        } else {
+            MaterialTheme.colorScheme.primary
+        },
+        label = "cache_bar_color",
+    )
 
-    Box(Modifier.fillMaxSize()) {
-        Column(
-            Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
+    SectionLabel(
+        title = "存储与缓存",
+        subtitle = "已用 ${formatBytes(cacheUsed)} / ${formatBytes(cacheLimit)}",
+    )
+    IslandCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            ScreenHeader("设置")
-
-            Spacer(Modifier.height(4.dp))
-
-            // 1. 个人账户卡片
-            AccountIslandCard(
-                account = account,
-                onOpenLogin = onOpenLogin,
-                onLogout = onLogout,
+            Text(
+                text = "本地试听缓存占用",
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
             )
+            Text(
+                text = "${(usageRatio * 100).toInt()}%",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = barColor,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp, bottom = 14.dp)
+                .height(8.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.7f)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(animatedRatio.coerceAtLeast(0.02f))
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .background(barColor),
+            )
+        }
 
-            Spacer(Modifier.height(18.dp))
-
-            // 2. 音频与音质卡片（即时向底层 SodaClient 与后台播放服务同步生效）
-            SectionLabel("音频与音质", subtitle = "切换后下一首立即生效")
-            IslandCard {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    QUALITY_OPTIONS.forEach { (tier, label) ->
-                        SelectablePill(
-                            label = label,
-                            selected = quality == tier,
-                            onClick = {
-                                quality = tier
-                                writeQuality(qualityFile, tier)
-                                scope.launch {
-                                    withContext(Dispatchers.IO) { client.setQualityPreference(tier) }
-                                    onQualityChanged()
-                                    status = "音质已切换为：$label（立即生效）"
-                                }
-                            },
-                        )
-                    }
-                }
-                val hint = QUALITY_HINTS[quality].orEmpty()
-                if (hint.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 12.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        Text(
-                            text = hint,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(18.dp))
-
-            // 3. 歌曲下载目录管理
-            val customDir = TrackDownloader.customDirUri
-            SectionLabel("歌曲下载", subtitle = "导出解密音频至本地目录")
-            IslandCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
-                IslandNavRow(
-                    title = "下载保存位置",
-                    subtitle = formatDownloadDirLabel(customDir),
-                    onClick = { dirPickerLauncher.launch(null) },
+        Text(
+            text = "缓存上限（超出后自动清理较早歌曲）",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 8.dp),
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            CACHE_LIMITS.forEach { (bytes, label) ->
+                SelectablePill(
+                    label = label,
+                    selected = !showCustomLimit && cacheLimit == bytes,
+                    onClick = {
+                        showCustomLimit = false
+                        cacheError = ""
+                        cacheLimit = bytes
+                        writeCacheLimit(cacheLimitFile, bytes)
+                        onStatus("缓存上限已设为 $label")
+                    },
                 )
-                if (!customDir.isNullOrBlank()) {
-                    HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 6.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "已使用自定义文件夹",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        SelectablePill(
-                            label = "恢复默认",
-                            selected = false,
-                            onClick = {
-                                TrackDownloader.updateCustomDir(null)
-                                status = "已恢复默认下载目录 (Music/Sodam)"
-                            },
-                        )
-                    }
-                }
             }
-
-            Spacer(Modifier.height(18.dp))
-
-            // 4. 存储与缓存可视化卡片
-            val usageRatio = if (cacheLimit > 0L) {
-                (cacheUsed.toFloat() / cacheLimit.toFloat()).coerceIn(0f, 1f)
-            } else {
-                0f
-            }
-            val animatedRatio by animateFloatAsState(targetValue = usageRatio, label = "cache_ratio")
-            val barColor by animateColorAsState(
-                targetValue = if (usageRatio >= 0.85f) {
-                    MaterialTheme.colorScheme.error
+            SelectablePill(
+                label = if (!isPresetLimit) {
+                    "自定义 (${cacheLimit / (1024 * 1024)} MB)"
                 } else {
-                    MaterialTheme.colorScheme.primary
+                    "自定义"
                 },
-                label = "cache_bar_color",
+                selected = showCustomLimit || !isPresetLimit,
+                onClick = { showCustomLimit = !showCustomLimit },
             )
+        }
 
-            SectionLabel(
-                title = "存储与缓存",
-                subtitle = "已用 ${formatBytes(cacheUsed)} / ${formatBytes(cacheLimit)}",
-            )
-            IslandCard {
+        AnimatedVisibility(visible = showCustomLimit) {
+            Column(Modifier.fillMaxWidth().padding(top = 12.dp)) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "本地试听缓存占用",
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                    )
-                    Text(
-                        text = "${(usageRatio * 100).toInt()}%",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = barColor,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp, bottom = 14.dp)
-                        .height(8.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.7f)),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(animatedRatio.coerceAtLeast(0.02f))
-                            .fillMaxHeight()
-                            .clip(CircleShape)
-                            .background(barColor),
-                    )
-                }
-
-                Text(
-                    text = "缓存上限（超出后自动清理较早歌曲）",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = 8.dp),
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    CACHE_LIMITS.forEach { (bytes, label) ->
-                        SelectablePill(
-                            label = label,
-                            selected = !showCustomLimit && cacheLimit == bytes,
-                            onClick = {
-                                showCustomLimit = false
+                    OutlinedTextField(
+                        value = customMbInput,
+                        onValueChange = { customMbInput = it },
+                        label = { Text("上限（MB）") },
+                        singleLine = true,
+                        isError = cacheError.isNotEmpty(),
+                        shape = RoundedCornerShape(14.dp),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        shape = RoundedCornerShape(14.dp),
+                        onClick = {
+                            val mb = customMbInput.trim().toLongOrNull()
+                            if (mb == null || mb !in MIN_CACHE_LIMIT_MB..MAX_CACHE_LIMIT_MB) {
+                                cacheError = "请输入 ${MIN_CACHE_LIMIT_MB}-${MAX_CACHE_LIMIT_MB} MB"
+                            } else {
                                 cacheError = ""
+                                val bytes = mb * 1024 * 1024
                                 cacheLimit = bytes
                                 writeCacheLimit(cacheLimitFile, bytes)
-                                status = "缓存上限已设为 $label"
-                            },
-                        )
-                    }
-                    SelectablePill(
-                        label = if (!isPresetLimit) {
-                            "自定义 (${cacheLimit / (1024 * 1024)} MB)"
-                        } else {
-                            "自定义"
+                                showCustomLimit = false
+                                onStatus("缓存上限已设为 $mb MB")
+                            }
                         },
-                        selected = showCustomLimit || !isPresetLimit,
-                        onClick = { showCustomLimit = !showCustomLimit },
-                    )
-                }
-
-                AnimatedVisibility(visible = showCustomLimit) {
-                    Column(Modifier.fillMaxWidth().padding(top = 12.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            OutlinedTextField(
-                                value = customMbInput,
-                                onValueChange = { customMbInput = it },
-                                label = { Text("上限（MB）") },
-                                singleLine = true,
-                                isError = cacheError.isNotEmpty(),
-                                shape = RoundedCornerShape(14.dp),
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                modifier = Modifier.weight(1f),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Button(
-                                shape = RoundedCornerShape(14.dp),
-                                onClick = {
-                                    val mb = customMbInput.trim().toLongOrNull()
-                                    if (mb == null || mb !in MIN_CACHE_LIMIT_MB..MAX_CACHE_LIMIT_MB) {
-                                        cacheError = "请输入 ${MIN_CACHE_LIMIT_MB}-${MAX_CACHE_LIMIT_MB} MB"
-                                    } else {
-                                        cacheError = ""
-                                        val bytes = mb * 1024 * 1024
-                                        cacheLimit = bytes
-                                        writeCacheLimit(cacheLimitFile, bytes)
-                                        showCustomLimit = false
-                                        status = "缓存上限已设为 $mb MB"
-                                    }
-                                },
-                            ) {
-                                Text("应用")
-                            }
-                        }
-                        if (cacheError.isNotEmpty()) {
-                            Text(
-                                text = cacheError,
-                                color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.labelSmall,
-                                modifier = Modifier.padding(top = 4.dp),
-                            )
-                        }
+                    ) {
+                        Text("应用")
                     }
                 }
-
-                Spacer(Modifier.height(14.dp))
-
-                val clearBg by animateColorAsState(
-                    targetValue = if (confirmClear) {
-                        MaterialTheme.colorScheme.error.copy(alpha = 0.16f)
-                    } else {
-                        MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
-                    },
-                    label = "clear_bg",
-                )
-                val clearFg by animateColorAsState(
-                    targetValue = if (confirmClear) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    },
-                    label = "clear_fg",
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(clearBg)
-                        .border(
-                            width = 0.8.dp,
-                            color = if (confirmClear) {
-                                MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
-                            } else {
-                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                            },
-                            shape = RoundedCornerShape(14.dp),
-                        )
-                        .bounceClick(enabled = !cacheBusy, scaleDown = 0.97f) {
-                            if (!confirmClear) {
-                                confirmClear = true
-                            } else {
-                                confirmClear = false
-                                cacheBusy = true
-                                scope.launch {
-                                    val freed = withContext(Dispatchers.IO) { client.clearCache() }
-                                    cacheUsed = withContext(Dispatchers.IO) { client.cacheSizeBytes() }
-                                    cacheBusy = false
-                                    status = "已清空缓存（释放 ${formatBytes(freed)}）"
-                                }
-                            }
-                        }
-                        .padding(vertical = 11.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
+                if (cacheError.isNotEmpty()) {
                     Text(
-                        text = when {
-                            cacheBusy -> "正在清理缓存…"
-                            confirmClear -> "再点一次确认清空本地缓存"
-                            else -> "清空本地缓存"
-                        },
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
-                        color = clearFg,
+                        text = cacheError,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(top = 4.dp),
                     )
                 }
             }
+        }
 
-            Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(14.dp))
 
-            // 5. 外观与个性化卡片
-            SectionLabel("外观与个性化")
-            IslandCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
-                IslandNavRow(
-                    title = "主题与界面风格",
-                    subtitle = themeSummary,
-                    onClick = onOpenTheme,
+        val clearBg by animateColorAsState(
+            targetValue = if (confirmClear) {
+                MaterialTheme.colorScheme.error.copy(alpha = 0.16f)
+            } else {
+                MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+            },
+            label = "clear_bg",
+        )
+        val clearFg by animateColorAsState(
+            targetValue = if (confirmClear) {
+                MaterialTheme.colorScheme.error
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+            label = "clear_fg",
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(clearBg)
+                .border(
+                    width = 0.8.dp,
+                    color = if (confirmClear) {
+                        MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                    },
+                    shape = RoundedCornerShape(14.dp),
                 )
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 8.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                )
-                Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "播放页动态取色浓度",
-                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                        )
-                        Text(
-                            text = if (backdropAlpha <= 0.01f) "关闭" else "${(backdropAlpha * 100).toInt()}%",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                .bounceClick(enabled = !cacheBusy, scaleDown = 0.97f) {
+                    if (!confirmClear) {
+                        confirmClear = true
+                    } else {
+                        confirmClear = false
+                        cacheBusy = true
+                        scope.launch {
+                            val freed = withContext(Dispatchers.IO) { client.clearCache() }
+                            cacheUsed = withContext(Dispatchers.IO) { client.cacheSizeBytes() }
+                            cacheBusy = false
+                            onStatus("已清空缓存（释放 ${formatBytes(freed)}）")
+                        }
                     }
+                }
+                .padding(vertical = 11.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = when {
+                    cacheBusy -> "正在清理缓存…"
+                    confirmClear -> "再点一次确认清空本地缓存"
+                    else -> "清空本地缓存"
+                },
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+                color = clearFg,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AppearanceAndHapticDetail(
+    backdropAlpha: Float,
+    hapticLevel: HapticLevel,
+    playButtonStyle: PlayButtonStyle,
+    onBackdropAlphaChange: (Float) -> Unit,
+    onHapticLevelChange: (HapticLevel) -> Unit,
+    onPlayButtonStyleChange: (PlayButtonStyle) -> Unit,
+    onStatus: (String) -> Unit,
+) {
+    val context = LocalContext.current
+
+    SectionLabel("播放页视觉", subtitle = "调节流光浓度与播放按钮动效")
+    IslandCard {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "播放页动态取色浓度",
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                )
+                Text(
+                    text = if (backdropAlpha <= 0.01f) "关闭" else "${(backdropAlpha * 100).toInt()}%",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Text(
+                text = "调节首页动态封面流光背景与高斯模糊的融合透明度",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+            Slider(
+                value = backdropAlpha,
+                onValueChange = onBackdropAlphaChange,
+                valueRange = 0f..1f,
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+            )
+        }
+
+        HorizontalDivider(
+            modifier = Modifier.padding(vertical = 10.dp),
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+        )
+
+        Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)) {
+            var previewPlaying by remember { mutableStateOf(true) }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f).padding(end = 12.dp)) {
                     Text(
-                        text = "调节首页动态封面流光背景与高斯模糊的融合透明度",
+                        text = "播放按钮动效样式",
+                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                    )
+                    Text(
+                        text = playButtonStyle.description,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 2.dp),
                     )
-                    Slider(
-                        value = backdropAlpha,
-                        onValueChange = onBackdropAlphaChange,
-                        valueRange = 0f..1f,
-                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                    )
                 }
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 8.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                MorphingPlayButton(
+                    isPlaying = previewPlaying,
+                    style = playButtonStyle,
+                    progress = 0.65f,
+                    size = 44.dp,
+                    iconSize = 19.dp,
+                    onClick = { previewPlaying = !previewPlaying },
                 )
-                Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp)) {
-                    var previewPlaying by remember { mutableStateOf(true) }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text(
-                                text = "播放按钮动效样式",
-                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                            )
-                            Text(
-                                text = playButtonStyle.description,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 2.dp),
-                            )
-                        }
-                        MorphingPlayButton(
-                            isPlaying = previewPlaying,
-                            style = playButtonStyle,
-                            progress = 0.65f,
-                            size = 44.dp,
-                            iconSize = 19.dp,
-                            onClick = { previewPlaying = !previewPlaying },
-                        )
-                    }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-                    ) {
-                        PlayButtonStyle.entries.forEach { styleItem ->
-                            SelectablePill(
-                                label = styleItem.label,
-                                selected = playButtonStyle == styleItem,
-                                onClick = {
-                                    onPlayButtonStyleChange(styleItem)
-                                    status = "播放按钮已切换：${styleItem.label}"
-                                },
-                            )
-                        }
-                    }
-                }
             }
-
-            Spacer(Modifier.height(18.dp))
-
-            // 6. 通用与实验室卡片
-            SectionLabel("通用与偏好")
-            IslandCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text(
-                            text = "首页每次刷新加载",
-                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                        )
-                        Text(
-                            text = "单页 $TRACKS_PER_PAGE 首，每次约加载 ${pageCount * TRACKS_PER_PAGE} 首",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 2.dp),
-                        )
-                    }
-                    StepperControl(
-                        valueText = "$pageCount 页",
-                        canDecrease = pageCount > 1,
-                        canIncrease = pageCount < MAX_PAGE_COUNT,
-                        onDecrease = {
-                            val next = (pageCount - 1).coerceAtLeast(1)
-                            onPageCountChange(next)
-                            status = "已设为每次加载 $next 页（约 ${next * TRACKS_PER_PAGE} 首）"
-                        },
-                        onIncrease = {
-                            val next = (pageCount + 1).coerceAtMost(MAX_PAGE_COUNT)
-                            onPageCountChange(next)
-                            status = "已设为每次加载 $next 页（约 ${next * TRACKS_PER_PAGE} 首）"
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+            ) {
+                PlayButtonStyle.entries.forEach { styleItem ->
+                    SelectablePill(
+                        label = styleItem.label,
+                        selected = playButtonStyle == styleItem,
+                        onClick = {
+                            onPlayButtonStyleChange(styleItem)
+                            onStatus("播放按钮已切换：${styleItem.label}")
                         },
                     )
                 }
-
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 12.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                )
-
-                Column(Modifier.fillMaxWidth()) {
-                    Text(
-                        text = "切歌震动触感",
-                        style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                    )
-                    Text(
-                        text = "上下滑动切换曲目落定时的微震反馈强度",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 2.dp, bottom = 10.dp),
-                    )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        HapticLevel.entries.forEach { level ->
-                            SelectablePill(
-                                label = level.label,
-                                selected = hapticLevel == level,
-                                onClick = {
-                                    onHapticLevelChange(level)
-                                    performSodamHaptic(context, level)
-                                    status = "切歌触感已设为：${level.label}"
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                    }
-                }
-
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 12.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                )
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable { onGuideDebugChange(!guideDebug) },
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text(
-                            text = "启动时显示滑动引导",
-                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                        )
-                        Text(
-                            text = "调试选项：每次启动都弹出上下切歌提示",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 2.dp),
-                        )
-                    }
-                    Switch(
-                        checked = guideDebug,
-                        onCheckedChange = onGuideDebugChange,
-                    )
-                }
             }
-
-            Spacer(Modifier.height(18.dp))
-
-            // 7. 关于与检查更新
-            SectionLabel("关于与更新")
-            IslandCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
-                IslandNavRow(
-                    title = "关于 SodaM Mobile",
-                    subtitle = "当前版本 v${appVersion.removePrefix("v")} · 仓库地址、检查更新与代理",
-                    onClick = onOpenAbout,
-                )
-            }
-
-            Spacer(Modifier.height(bottomInset))
         }
+    }
 
-        FloatingStatusPill(
-            message = status,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = bottomInset + 8.dp),
+    Spacer(Modifier.height(18.dp))
+
+    SectionLabel("触感反馈")
+    IslandCard {
+        Text(
+            text = "切歌震动触感",
+            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
         )
+        Text(
+            text = "上下滑动切换曲目落定时的微震反馈强度",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp, bottom = 10.dp),
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            HapticLevel.entries.forEach { level ->
+                SelectablePill(
+                    label = level.label,
+                    selected = hapticLevel == level,
+                    onClick = {
+                        onHapticLevelChange(level)
+                        performSodamHaptic(context, level)
+                        onStatus("切歌触感已设为：${level.label}")
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BilibiliFallbackDetail(
+    bilibiliFallbackEnabled: Boolean,
+    bilibiliCookieConfigured: Boolean,
+    onBilibiliFallbackChange: (Boolean) -> Unit,
+    onReadBilibiliCookie: () -> String,
+    onSaveBilibiliCookie: (String) -> Unit,
+    onStatus: (String) -> Unit,
+) {
+    var cookieInput by remember { mutableStateOf(onReadBilibiliCookie()) }
+
+    SectionLabel("兜底策略", subtitle = "非 VIP 账号听 VIP 曲目时自动生效")
+    IslandCard {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { onBilibiliFallbackChange(!bilibiliFallbackEnabled) },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(
+                    text = "非 VIP 自动使用 B站音源",
+                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                )
+                Text(
+                    text = "当账号非 VIP 且曲目为 VIP 歌曲时，起播前跳过汽水试听片段，直接匹配 B站完整音频",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            Switch(
+                checked = bilibiliFallbackEnabled,
+                onCheckedChange = {
+                    onBilibiliFallbackChange(it)
+                    onStatus(if (it) "已开启 Bilibili 音源兜底" else "已关闭 Bilibili 音源兜底")
+                },
+            )
+        }
+    }
+
+    Spacer(Modifier.height(18.dp))
+
+    SectionLabel(
+        title = "Bilibili Cookie（可选）",
+        subtitle = if (bilibiliCookieConfigured) "已配置 · 可降低搜索风控并获取高码率音轨" else "未配置 · 默认使用免登录 WBI 公开音频流",
+    )
+    IslandCard {
+        Text(
+            text = "粘贴包含 SESSDATA 的 B站网页 Cookie（留空则走免登录匿名模式）。Cookie 仅保存于本机私有目录。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = cookieInput,
+            onValueChange = { cookieInput = it },
+            label = { Text("Bilibili Cookie") },
+            minLines = 3,
+            maxLines = 6,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Button(
+                onClick = {
+                    val clean = cookieInput.trim()
+                    onSaveBilibiliCookie(clean)
+                    onStatus(if (clean.isEmpty()) "已清空 B站 Cookie" else "已保存 B站 Cookie")
+                },
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("保存 Cookie")
+            }
+            OutlinedButton(
+                onClick = {
+                    cookieInput = ""
+                    onSaveBilibiliCookie("")
+                    onStatus("已清空 B站 Cookie")
+                },
+            ) {
+                Text("清除")
+            }
+        }
     }
 }
 
