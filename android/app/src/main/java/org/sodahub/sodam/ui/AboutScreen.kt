@@ -47,6 +47,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -93,6 +95,8 @@ internal data class ReleaseCheckResult(
 fun AboutScreen(
     appVersion: String,
     updateProxy: UpdateProxy,
+    debugMode: Boolean = false,
+    onUnlockDebugMode: () -> Unit = {},
     onUpdateProxyChange: (UpdateProxy) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -110,6 +114,8 @@ fun AboutScreen(
     var downloadProgress by remember { mutableFloatStateOf(-1f) }
     var downloadedApk by remember { mutableStateOf<File?>(null) }
     var status by remember { mutableStateOf("") }
+    var versionTapCount by remember { mutableIntStateOf(0) }
+    var lastVersionTapMs by remember { mutableLongStateOf(0L) }
 
     LaunchedEffect(status) {
         if (status.isNotEmpty()) {
@@ -175,6 +181,25 @@ fun AboutScreen(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f))
+                                .clickable {
+                                    if (debugMode) {
+                                        status = "调试模式已开启，可在底栏「调试」Tab 使用"
+                                        return@clickable
+                                    }
+                                    val now = System.currentTimeMillis()
+                                    val next = if (now - lastVersionTapMs <= 1_500L) versionTapCount + 1 else 1
+                                    lastVersionTapMs = now
+                                    if (next >= 5) {
+                                        versionTapCount = 0
+                                        onUnlockDebugMode()
+                                        status = "已调出调试模式，底部新增「调试」Tab"
+                                    } else {
+                                        versionTapCount = next
+                                        if (next >= 2) {
+                                            status = "再点击 ${5 - next} 次开启调试模式"
+                                        }
+                                    }
+                                }
                                 .padding(horizontal = 10.dp, vertical = 3.dp),
                         ) {
                             Text(

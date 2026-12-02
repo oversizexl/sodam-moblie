@@ -60,6 +60,12 @@ class MainActivity : ComponentActivity() {
         val playButtonStyleFile = File(filesDir, "play_button_style.txt").absolutePath
         val updateProxyFile = File(filesDir, "update_proxy.txt").absolutePath
         val ignoredUpdateFile = File(filesDir, "ignored_update_version.txt").absolutePath
+        val debugModeFile = File(filesDir, "debug_mode.txt").absolutePath
+        val debugLoggingFile = File(filesDir, "debug_logging.txt").absolutePath
+        val debugMockNonVipFile = File(filesDir, "debug_mock_non_vip.txt").absolutePath
+        val bilibiliFallbackFile = File(filesDir, "bilibili_fallback.txt").absolutePath
+        val bilibiliCookieFile = File(filesDir, "bilibili_cookie.txt").absolutePath
+        val lyricOffsetsFile = File(filesDir, "lyric_offsets.json").absolutePath
         setContent {
             SodamApp(
                 deviceFile = deviceFile,
@@ -84,6 +90,12 @@ class MainActivity : ComponentActivity() {
                 playButtonStyleFile = playButtonStyleFile,
                 updateProxyFile = updateProxyFile,
                 ignoredUpdateFile = ignoredUpdateFile,
+                debugModeFile = debugModeFile,
+                debugLoggingFile = debugLoggingFile,
+                debugMockNonVipFile = debugMockNonVipFile,
+                bilibiliFallbackFile = bilibiliFallbackFile,
+                bilibiliCookieFile = bilibiliCookieFile,
+                lyricOffsetsFile = lyricOffsetsFile,
             )
         }
     }
