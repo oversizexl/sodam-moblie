@@ -1,8 +1,16 @@
 package org.sodahub.sodam
 
 import android.content.ComponentName
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -73,8 +81,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -1423,13 +1434,16 @@ fun SodamApp(
                     val hasMiniPlayer = miniRadio != null || miniTrack != null
                     val homeBottomInset = (if (isCleanMode) 76.dp else 82.dp) + navBarInsetsBottom
                     val subPageBottomInset = (if (hasMiniPlayer) 156.dp else 88.dp) + navBarInsetsBottom
+                    val navBackdrop = rememberLayerBackdrop()
 
                     Box(Modifier.fillMaxSize()) {
                         Crossfade(
                             targetState = tab,
                             animationSpec = tween(durationMillis = 180),
                             label = "root_tab_crossfade",
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .then(if (isCleanMode) Modifier.layerBackdrop(navBackdrop) else Modifier),
                         ) { activeTab ->
                             when (activeTab) {
                                 RootTab.Home -> PlayerHomeScreen(
@@ -1690,6 +1704,7 @@ fun SodamApp(
                                 FloatingCleanNavBar(
                                     current = tab,
                                     tabs = navTabs,
+                                    backdrop = navBackdrop,
                                     onSelect = { tab = it },
                                     modifier = Modifier.padding(horizontal = 28.dp, vertical = 10.dp),
                                 )
@@ -1872,12 +1887,30 @@ private fun NavTabIcon(
 private fun FloatingCleanNavBar(
     current: RootTab,
     tabs: List<RootTab>,
+    backdrop: Backdrop,
     onSelect: (RootTab) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val selectedIndex = tabs.indexOf(current).coerceAtLeast(0)
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val hasBlurSupport = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
+    // 浅色/深色玻璃表面着色：Android 12+ 配合真实模糊与折射用低透明玻璃感，低版本提高兜底遮罩保证文字可读
+    val glassSurfaceTint = when {
+        hasBlurSupport && isDark -> Color(0xFF14181F).copy(alpha = 0.42f)
+        hasBlurSupport && !isDark -> Color(0xFFFAFAFC).copy(alpha = 0.36f)
+        isDark -> MaterialTheme.colorScheme.surface.copy(alpha = 0.88f)
+        else -> MaterialTheme.colorScheme.surface.copy(alpha = 0.86f)
+    }
+    val rimBorderBrush = Brush.verticalGradient(
+        colors = if (isDark) {
+            listOf(Color.White.copy(alpha = 0.28f), Color.White.copy(alpha = 0.08f))
+        } else {
+            listOf(Color.White.copy(alpha = 0.72f), Color.White.copy(alpha = 0.24f))
+        },
+    )
 
     var barWidthPx by remember { mutableIntStateOf(1) }
     var isDragging by remember { mutableStateOf(false) }
@@ -1885,23 +1918,27 @@ private fun FloatingCleanNavBar(
     val latestCurrent by rememberUpdatedState(current)
     val latestOnSelect by rememberUpdatedState(onSelect)
 
-    Surface(
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .height(60.dp)
-            .shadow(
-                elevation = 14.dp,
-                shape = CircleShape,
-                spotColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f),
+            .drawBackdrop(
+                backdrop = backdrop,
+                shape = { CircleShape },
+                effects = {
+                    vibrancy()
+                    blur(8f.dp.toPx())
+                    lens(16f.dp.toPx(), 32f.dp.toPx())
+                },
+                onDrawSurface = {
+                    drawRect(glassSurfaceTint)
+                },
             )
-            .clip(CircleShape)
             .border(
-                width = 0.8.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.48f),
+                width = 0.9.dp,
+                brush = rimBorderBrush,
                 shape = CircleShape,
             ),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
-        tonalElevation = 8.dp,
     ) {
         BoxWithConstraints(
             modifier = Modifier
@@ -1963,40 +2000,76 @@ private fun FloatingCleanNavBar(
                 animationSpec = if (isDragging) {
                     spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessHigh)
                 } else {
-                    spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow)
+                    spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow)
                 },
                 label = "nav_indicator_x",
             )
-            val indicatorScale by animateFloatAsState(
-                targetValue = if (isDragging) 1.05f else 1f,
-                animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
-                label = "nav_indicator_scale",
+            // 拖拽切换时产生水滴形变张力（横向微延展、纵向微收束），松手弹性回位
+            val indicatorScaleX by animateFloatAsState(
+                targetValue = if (isDragging) 1.09f else 1f,
+                animationSpec = spring(dampingRatio = 0.58f, stiffness = Spring.StiffnessMedium),
+                label = "nav_indicator_scale_x",
+            )
+            val indicatorScaleY by animateFloatAsState(
+                targetValue = if (isDragging) 0.94f else 1f,
+                animationSpec = spring(dampingRatio = 0.58f, stiffness = Spring.StiffnessMedium),
+                label = "nav_indicator_scale_y",
             )
 
-            // 液态滑动高亮药丸底板
+            val primary = MaterialTheme.colorScheme.primary
+            val pillBrush = Brush.verticalGradient(
+                colors = if (isDark) {
+                    listOf(
+                        primary.copy(alpha = if (isDragging) 0.34f else 0.24f),
+                        primary.copy(alpha = if (isDragging) 0.20f else 0.14f),
+                    )
+                } else {
+                    listOf(
+                        Color.White.copy(alpha = if (isDragging) 0.65f else 0.54f),
+                        primary.copy(alpha = if (isDragging) 0.28f else 0.20f),
+                    )
+                },
+            )
+            val pillRimColor = if (isDark) {
+                Color.White.copy(alpha = if (isDragging) 0.36f else 0.20f)
+            } else {
+                Color.White.copy(alpha = if (isDragging) 0.88f else 0.72f)
+            }
+
+            // 液态玻璃滑动高亮水滴胶囊
             Box(
                 modifier = Modifier
                     .offset(x = indicatorOffset)
                     .width(slotWidth)
                     .fillMaxHeight()
                     .graphicsLayer {
-                        scaleX = indicatorScale
-                        scaleY = indicatorScale
+                        scaleX = indicatorScaleX
+                        scaleY = indicatorScaleY
                     }
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primary.copy(alpha = if (isDragging) 0.22f else 0.14f)),
+                    .background(pillBrush)
+                    .border(
+                        width = 0.8.dp,
+                        color = pillRimColor,
+                        shape = CircleShape,
+                    ),
             )
 
-            // 前景图标与标签
+            // 前景图标与标签：浅色透明玻璃底上略压深主题色以保证清晰对比度
+            val selectedContentColor = if (!isDark && primary.luminance() > 0.35f) {
+                lerp(primary, Color.Black, 0.34f)
+            } else {
+                primary
+            }
+            val unselectedContentColor = MaterialTheme.colorScheme.onSurface.copy(
+                alpha = if (isDark) 0.74f else 0.72f,
+            )
+
             Row(modifier = Modifier.fillMaxSize()) {
                 tabs.forEach { tabItem ->
                     val selected = current == tabItem
                     val tint by animateColorAsState(
-                        targetValue = if (selected) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
+                        targetValue = if (selected) selectedContentColor else unselectedContentColor,
                         label = "clean_tab_tint",
                     )
                     Column(

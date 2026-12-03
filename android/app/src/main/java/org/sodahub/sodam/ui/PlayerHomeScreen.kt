@@ -1788,18 +1788,19 @@ private fun InfoBadge(
     color: Color,
     onClick: (() -> Unit)? = null,
 ) {
+    val badgeColors = rememberAdaptiveBadgeColors(color)
     val modifier = Modifier
         .padding(end = 6.dp)
         .clip(RoundedCornerShape(8.dp))
-        .background(color.copy(alpha = 0.14f))
-        .border(0.6.dp, color.copy(alpha = 0.25f), RoundedCornerShape(8.dp))
+        .background(badgeColors.container)
+        .border(0.7.dp, badgeColors.border, RoundedCornerShape(8.dp))
         .let { m -> if (onClick != null) m.bounceClick(scaleDown = 0.92f, onClick = onClick) else m }
         .padding(horizontal = 7.dp, vertical = 2.dp)
 
     Text(
         text = text,
         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-        color = color,
+        color = badgeColors.content,
         modifier = modifier,
     )
 }

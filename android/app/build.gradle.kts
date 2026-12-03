@@ -109,4 +109,7 @@ dependencies {
 
     // 封面加载。Coil 2 自带 OkHttp 网络层，且不会把 Compose 拉到 1.12（AGP 8.13 不支持）。
     implementation("io.coil-kt:coil-compose:2.7.0")
+
+    // 液态玻璃背景采样、实时高斯模糊与光学折射效果（Android 13+ 全特效，低版本优雅降级）。
+    implementation("io.github.kyant0:backdrop:1.0.6")
 }

@@ -231,7 +231,7 @@ internal fun paletteStyleLabel(value: String): String =
 
 /** 界面风格：Material You / 简洁（参考 NeriPlayer）。 */
 internal val UI_STYLES = listOf(
-    UI_STYLE_CLEAN to ("简洁" to "中性配色、连续圆角，长时间使用更轻松"),
+    UI_STYLE_CLEAN to ("简洁" to "液态玻璃悬浮底栏、中性配色与连续圆角"),
     UI_STYLE_MATERIAL to ("Material You" to "经典 Material 3，强调色贯穿界面"),
 )
 

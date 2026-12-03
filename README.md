@@ -22,7 +22,7 @@
   </p>
 </div>
 
-**SodaM Mobile** 是面向 Android 设备的第三方汽水音乐客户端（`minSdk 26` / `targetSdk 36`，默认 `arm64-v8a`）。应用采用 **Jetpack Compose + Material 3 + Media3** 构建原生移动端交互，并通过 **UniFFI（`sodam-ffi`）** 直接调用 Rust 领域层 [`sodam-core`](crates/sodam-core) 与 [`libresoda`](https://github.com/sodahub-org/libresoda)，兼顾流畅的移动端手势体验、无损音质取流与稳定的本地/离线播放能力。
+**SodaM Mobile** 是面向 Android 设备的第三方汽水音乐客户端（`minSdk 26` / `targetSdk 36`，默认 `arm64-v8a`）。应用采用 **Jetpack Compose + Material 3 + Media3** 构建原生移动端交互，并通过 **UniFFI（`sodam-ffi`）** 直接调用 Rust 领域层 [`sodam-core`](crates/sodam-core) 与 [`libresoda`](https://github.com/sodahub-org/libresoda)，兼顾流畅的移动端手势体验、无损音质取流、FM 广播直播、B 站音源兜底与多签名节点容灾能力。
 
 > **非官方项目声明**：本项目由社区开发维护，与汽水音乐官方无关；账号登录、歌单与曲库服务均来自汽水音乐官方接口。
 
@@ -35,45 +35,92 @@
     <tr>
       <td align="center" width="33%">
         <img src="docs/img/android-01.jpeg" width="240" alt="SodaM Mobile 播放主页"><br>
-        <sub><b>播放主页</b> · 动态渐变与悬浮底栏</sub>
+        <sub><b>播放主页</b> · 动态封面渐变与双行歌词</sub>
       </td>
       <td align="center" width="33%">
         <img src="docs/img/android-02.jpeg" width="240" alt="SodaM Mobile 全屏歌词页"><br>
-        <sub><b>全屏歌词</b> · 横滑直达与胶囊返回</sub>
+        <sub><b>全屏歌词</b> · 右滑直达与胶囊返回</sub>
       </td>
       <td align="center" width="33%">
-        <img src="docs/img/android-03.jpeg" width="240" alt="SodaM Mobile 发现页"><br>
-        <sub><b>发现页</b> · 两行歌单与离线入口</sub>
+        <img src="docs/img/android-14.jpeg" width="240" alt="SodaM Mobile 发现页"><br>
+        <sub><b>发现页</b> · FM 电台与推荐歌单</sub>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" width="33%">
+        <img src="docs/img/android-09.jpeg" width="240" alt="SodaM Mobile FM 广播播放"><br>
+        <sub><b>FM 广播直播</b> · 声波律动、定时与回听</sub>
+      </td>
+      <td align="center" width="33%">
+        <img src="docs/img/android-05.jpeg" width="240" alt="SodaM Mobile 全国电台地区筛选"><br>
+        <sub><b>全国电台筛选</b> · 央广与 32 地区频道</sub>
+      </td>
+      <td align="center" width="33%">
+        <img src="docs/img/android-11.jpeg" width="240" alt="SodaM Mobile 签名服务管理"><br>
+        <sub><b>签名服务</b> · 多节点测速与故障自动顺延</sub>
       </td>
     </tr>
   </table>
 </div>
 
+<details>
+  <summary>展开查看更多界面截图（歌手详情、电台节目单、发现页全览、综合搜索）</summary>
+  <br>
+  <div align="center">
+    <table>
+      <tr>
+        <td align="center" width="25%" valign="top">
+          <img src="docs/img/android-06.jpeg" width="190" alt="SodaM Mobile 歌手详情页"><br>
+          <sub><b>歌手详情</b> · 一键播放全部与批量下载</sub>
+        </td>
+        <td align="center" width="25%" valign="top">
+          <img src="docs/img/android-08.jpeg" width="190" alt="SodaM Mobile 广播节目单"><br>
+          <sub><b>今日节目单</b> · 直播状态与节目回听</sub>
+        </td>
+        <td align="center" width="25%" valign="top">
+          <img src="docs/img/android-04.jpeg" width="190" alt="SodaM Mobile 发现页全览"><br>
+          <sub><b>发现页（长图）</b> · 包含底部个人歌单视图</sub>
+        </td>
+        <td align="center" width="25%" valign="top">
+          <img src="docs/img/android-07.jpeg" width="190" alt="SodaM Mobile 综合搜索结果"><br>
+          <sub><b>综合搜索（长图）</b> · 艺人、单曲、歌单与专辑</sub>
+        </td>
+      </tr>
+    </table>
+  </div>
+</details>
+
 ---
 
 ## 核心特性
 
-### 沉浸式全屏播放体验
-- **Edge-to-Edge 全屏动态背景**：内容自然延伸至状态栏与系统导航栏区域；基于当前播放歌曲封面实时提取主色生成动态渐变背景（兼容 Android 8–16），并可在设置页自由调节动态背景浓度。
+### 沉浸式全屏播放与播控
+- **Edge-to-Edge 动态渐变背景**：内容自然延伸至状态栏与导航栏；基于当前播放封面实时提取主色生成动态渐变背景（兼容 Android 8–16），支持在设置页调节流光背景透明度。
 - **手势切歌与歌词联动**：
-  - 首页支持上下滑动切歌并保留封面视差动效，配备极简双点翻页指示器与封面加载呼吸淡入占位；
-  - 首页向右横滑直接进入全屏歌词页，右下角提供「封面」返回胶囊按钮；
-  - 点击首页歌名直达所属专辑页，点击歌手名直达歌手详情页，点击音质标签直达设置页。
+  - 首页支持上下滑动切歌并带封面视差动效，配备双点指示器与封面加载过渡；
+  - 首页向右横滑直接进入全屏歌词页，右下角提供「封面」返回胶囊；
+  - 更多菜单内置**定时关闭**与**歌词时间偏移校准**（`-0.5s` / `-0.1s` / 归零 / `+0.1s` / `+0.5s`，按曲目自动记忆）；
+  - 点击歌名、歌手名或音质标签可直达对应专辑详情、歌手详情或设置页。
+- **可定制动效与触感**：
+  - **4 种播放按钮形变动效（`PlayButtonStyle`）**：支持热切换 `ProgressRing`（环绕进度）、`FrostedPulse`（磨砂呼吸）、`CapsuleMorph`（宽胶囊态）与 `MinimalContrast`（纯粹高反差）；
+  - **流体细轨进度条（`FluidSeekBar`）** 与 **分级切歌触感反馈（`HapticLevel`）**。
 
-### 可定制播控与交互细节
-- **4 种可热切换播放按钮动效（`PlayButtonStyle`）**：支持在设置或主题页实时切换「环绕进度（`ProgressRing`）」「磨砂呼吸（`FrostedPulse`）」「宽胶囊态（`CapsuleMorph`）」「纯粹高反差（`MinimalContrast`）」。
-- **流体细轨进度条（`FluidSeekBar`）**：拖拽与播放状态平滑过渡，响应跟手。
-- **切歌触感震动微调**：支持在设置页对切歌触感反馈强度进行分级调节或关闭。
+### 主题系统与双风格导航
+- **外观与个性化**：内置跟随系统/浅色/深色模式、多款主题主色（默认青绿）及 Material 调色板风格切换。
+- **双风格底部导航栏**：支持**简洁模式**（悬浮液态玻璃胶囊底栏，基于背景采样模糊与透镜折射，支持长按后左右滑动切页）与 **Material You 模式**（贴底融合并带 `Crossfade` 过渡）。
 
-### 双风格底部导航栏
-- **简洁模式**：悬浮胶囊样式底部导航栏，支持长按后左右滑动丝滑切换页面。
-- **Material You 模式**：固定贴合底部并与首页动态渐变背景自然融合，页面切换带有 `Crossfade` 过渡动画。
+### 发现、搜索、FM 广播与离线下载
+- **发现与资源详情**：支持「我喜欢的音乐」云端同步、两行横滑推荐歌单与个人歌单；「本地已下载」自动校验磁盘文件一致性；歌手、专辑与歌单详情页支持单曲与批量下载（可通过系统 SAF 自定义保存目录）。
+- **FM 广播电台**：覆盖全国/央广及 32 个省市地区频道，支持电台收藏、实时节目单刷新、往期节目回听、定时关闭及直播流过期自动重连刷新。
+- **多维综合搜索**：聚合展示「你可能想搜」艺人、单曲、歌单与专辑，支持持久化搜索历史胶囊与后台媒体通知栏/锁屏播放控制（Media3 `ExoPlayer` + `MediaSession`）。
 
-### 发现、搜索与离线下载管理
-- **发现与歌单浏览**：支持「我喜欢的音乐」实时曲数校准同步、两行整体横滑推荐歌单网格，以及「本地已下载」离线管理视图（自动校验物理文件存在性，及时同步外部删除状态）。
-- **单曲与批量下载**：单曲三点菜单整合「喜欢 / 取消喜欢」与「下载当前音质」，歌单与专辑支持批量下载；设置页可通过系统目录选择器（SAF）自定义下载保存路径。
-- **即时音质切换**：在设置页切换音质档位后即时重取流生效，无需重启应用。
-- **搜索与后台播放**：支持持久化搜索历史胶囊（单条删除与一键清空），并依托 Media3 `ExoPlayer` 与 `MediaSession` 提供后台播放、通知栏及锁屏控制。
+### 签名服务高可用与 Bilibili 兜底
+- **多节点签名与故障自动转移**：默认内置公共 [`libmssdk`](https://github.com/sodahub-org/libmssdk) 签名节点，支持在「设置 -> 播放与内容 -> 签名服务」中查看列表、单行或并发「全部测速」、增删自定义节点，并在主节点异常时自动顺延切换至下一个可用节点。
+- **非 VIP 自动 Bilibili 音源兜底**：当非 VIP 账号遇到 VIP 曲目时，支持自动跳过试听片段，改用 B站公开 WBI 音频流与 CC/字幕兜底完整播放（支持在播放更多菜单中手动切换候选 B站搜索结果，或选填个人 B站 Cookie）。
+
+### 账号鉴权与开发者调试
+- **扫码与 Cookie 登录**：支持汽水音乐 App 扫码（含二维码倒计时与安全二次验证 WebView 闭环）或直接粘贴 Cookie 登录，冷启动校验会话并在失效时统一引导重登。
+- **隐藏调试模式**：在关于页连点版本号 5 次即可解锁「调试」Tab，提供非 VIP 模拟开关、汽水 / Bilibili 接口在线测试及脱敏日志导出功能。
 
 ---
 
@@ -82,11 +129,11 @@
 ```text
 SodaM Mobile
 ├── android/                  Jetpack Compose + Material 3 + Media3 原生应用
-│   └── app/src/main/         界面、播放器控制、下载器与 UniFFI Kotlin 绑定
-├── crates/sodam-ffi/         UniFFI 桥接层，编译产物为 libsodam_ffi.so 与 Kotlin 绑定
+│   └── app/src/main/         界面、播放器服务、电台/B站模块、下载器与 UniFFI 绑定
+├── crates/sodam-ffi/         UniFFI 桥接层（含多签名节点容灾、测速与 libsodam_ffi.so 导出）
 └── crates/sodam-core/        配置、会话、队列、音乐库与音频流封装（纯 Rust）
     └── libresoda             汽水接口、取流、解密与扫码登录
-        └── libmssdk          外部可选应用签名服务，用于完整音质链路
+        └── libmssdk          外部签名服务协议对接
 ```
 
 | 路径 | 说明 |
@@ -155,11 +202,10 @@ CI 发布必须使用固定的 release 密钥。否则每次构建都会生成�
 
 ## 配置与使用说明
 
-- **账号与签名**：首次打开可在登录页通过扫码或粘贴 Cookie 登录；Android 端当前直接使用内置默认 [`libmssdk`](https://github.com/sodahub-org/libmssdk) 签名服务（暂未在设置页开放自定义签名地址入口）。
-- **音质偏好**：支持自动（`auto`）、Hi-Res 无损（`hires`）、无损（`lossless`）、杜比全景声（`dolby`）、极高（`highest`）、较高（`medium`）、流畅（`low`）。其中「自动」不设上限，由服务端按账号权益与单曲可用档位收敛。
-- **外观与下载**：动态渐变背景透明度、播放按钮动效样式、底部导航栏风格（简洁 / Material You）、切歌震动强度及自定义下载目录均可在应用内设置与主题页调整并持久化保存。
-- **关于与在线更新**：设置页内置「关于」页面，支持展示当前版本号、直达开源仓库、配置更新代理及在线检查 GitHub Release 并下载安装更新包。
-- **隐私安全**：请勿在公共仓库或日志中提交个人 Cookie、签名 Token、抓包签名头或真实设备指纹。
+- **账号与签名服务**：支持扫码或粘贴 Cookie 登录；「设置 -> 播放与内容 -> 签名服务」支持查看内置节点、并发测速、热切换、自定义添加/删除签名节点，以及异常时自动顺延切换到下一个可用节点。
+- **音质与播放内容**：支持自动（`auto`）、Hi-Res 无损（`hires`）、无损（`lossless`）、杜比全景声（`dolby`）、极高（`highest`）、较高（`medium`）、流畅（`low`）档位切换并即时生效；支持设置每次刷新页数与开启/配置 Bilibili 音源兜底。
+- **外观、存储与更新**：动态背景透明度、播放按钮样式、主题风格、切歌触感、缓存上限、SAF 下载目录及「关于」页的 GitHub Release 代理与在线检查更新均收拢在对应二级设置页面，改动自动持久化。
+- **隐私安全**：请勿在公共仓库或日志中提交个人 Cookie、完整签名 Token、抓包签名头或真实设备指纹。
 
 ---
 

@@ -125,26 +125,38 @@ fun SettingsScreen(
     }
 
     val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
+    val scrollState = rememberScrollState()
 
     Column(
         Modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp),
+            .statusBarsPadding(),
     ) {
-        ScreenHeader("设置")
-
-        Spacer(Modifier.height(4.dp))
-
-        // 1. 个人账户卡片
-        AccountIslandCard(
-            account = account,
-            onOpenLogin = onOpenLogin,
-            onLogout = onLogout,
+        ScreenHeader(
+            title = "设置",
+            modifier = Modifier.padding(horizontal = 16.dp),
         )
+        if (scrollState.value > 0) {
+            HorizontalDivider(color = dividerColor)
+        }
 
-        Spacer(Modifier.height(18.dp))
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(scrollState)
+                .padding(horizontal = 16.dp),
+        ) {
+            Spacer(Modifier.height(4.dp))
+
+            // 1. 个人账户卡片
+            AccountIslandCard(
+                account = account,
+                onOpenLogin = onOpenLogin,
+                onLogout = onLogout,
+            )
+
+            Spacer(Modifier.height(18.dp))
 
         // 2. 播放与内容
         SectionLabel("播放与内容")
@@ -213,6 +225,7 @@ fun SettingsScreen(
         }
 
         Spacer(Modifier.height(bottomInset))
+        }
     }
 }
 
@@ -263,18 +276,32 @@ internal fun SettingsDetailScreen(
         TrackDownloader.events.collect { status = it }
     }
 
+    val detailScrollState = rememberScrollState()
+
     Box(Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
+                .navigationBarsPadding(),
         ) {
-            ScreenHeader(section.title, onBack = onBack)
+            ScreenHeader(
+                title = section.title,
+                onBack = onBack,
+                modifier = Modifier.padding(horizontal = 16.dp),
+            )
+            if (detailScrollState.value > 0) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+            }
 
-            Spacer(Modifier.height(6.dp))
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(detailScrollState)
+                    .padding(horizontal = 16.dp),
+            ) {
+                Spacer(Modifier.height(6.dp))
 
             when (section) {
                 SettingsSection.SignerService -> SignerServiceDetail(
@@ -328,6 +355,7 @@ internal fun SettingsDetailScreen(
             }
 
             Spacer(Modifier.height(28.dp))
+            }
         }
 
         FloatingStatusPill(
@@ -1369,17 +1397,26 @@ private fun AccountIslandCard(
                         ),
                     )
                     Spacer(Modifier.height(4.dp))
-                    val badgeColor = if (account.vip) Color(0xFFFFB300) else MaterialTheme.colorScheme.onSurfaceVariant
+                    val vipColors = if (account.vip) {
+                        rememberAdaptiveBadgeColors(Color(0xFFFFB300))
+                    } else {
+                        BadgeColors(
+                            container = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
+                            content = MaterialTheme.colorScheme.onSurfaceVariant,
+                            border = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .background(badgeColor.copy(alpha = 0.16f))
+                            .background(vipColors.container)
+                            .border(0.7.dp, vipColors.border, RoundedCornerShape(8.dp))
                             .padding(horizontal = 8.dp, vertical = 2.dp),
                     ) {
                         Text(
-                            text = if (account.vip) "VIP 尊享会员" else "标准用户",
+                            text = if (account.vip) "VIP" else "标准用户",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = badgeColor,
+                            color = vipColors.content,
                         )
                     }
                 }

@@ -60,6 +60,7 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -702,5 +703,42 @@ private fun PlayPauseMorphIcon(
                 }
             }
         }
+    }
+}
+
+internal data class BadgeColors(
+    val container: Color,
+    val content: Color,
+    val border: Color,
+)
+
+/**
+ * 状态胶囊自适应对比度配色：
+ * - 浅色模式下使用高不透明度柔底 + 压深后的高对比字色，避免叠在亮色背景/动态封面上文字发虚；
+ * - 深色模式下保留半透明透亮底色与明亮字色。
+ */
+@Composable
+internal fun rememberAdaptiveBadgeColors(accent: Color): BadgeColors {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    return if (isDark) {
+        val fg = if (accent.luminance() < 0.35f) lerp(accent, Color.White, 0.32f) else accent
+        BadgeColors(
+            container = accent.copy(alpha = 0.20f),
+            content = fg,
+            border = accent.copy(alpha = 0.35f),
+        )
+    } else {
+        val fg = if (accent.luminance() > 0.25f) {
+            lerp(accent, Color.Black, 0.54f)
+        } else {
+            lerp(accent, Color.Black, 0.22f)
+        }
+        val bg = lerp(Color.White, accent, 0.16f).copy(alpha = 0.90f)
+        val stroke = lerp(accent, Color.Black, 0.22f).copy(alpha = 0.32f)
+        BadgeColors(
+            container = bg,
+            content = fg,
+            border = stroke,
+        )
     }
 }
