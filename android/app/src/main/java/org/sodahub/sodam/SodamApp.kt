@@ -63,6 +63,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -94,6 +95,9 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -123,6 +127,9 @@ import org.sodahub.sodam.ui.SearchScreen
 import org.sodahub.sodam.ui.SettingsDetailScreen
 import org.sodahub.sodam.ui.SettingsScreen
 import org.sodahub.sodam.ui.SettingsSection
+import org.sodahub.sodam.ui.SignerEntry
+import org.sodahub.sodam.ui.SignerProbeState
+import org.sodahub.sodam.ui.SignerStoreState
 import org.sodahub.sodam.ui.SodamTheme
 import org.sodahub.sodam.ui.StartupUpdateDialog
 import org.sodahub.sodam.ui.ThemeScreen
@@ -135,6 +142,7 @@ import org.sodahub.sodam.ui.PlayButtonStyle
 import org.sodahub.sodam.ui.UpdateProxy
 import org.sodahub.sodam.ui.clearCookie
 import org.sodahub.sodam.ui.clearSavedScene
+import org.sodahub.sodam.ui.createCustomSignerId
 import org.sodahub.sodam.ui.downloadUpdateApk
 import org.sodahub.sodam.ui.fetchLatestRelease
 import org.sodahub.sodam.ui.installApk
@@ -159,14 +167,19 @@ import org.sodahub.sodam.ui.readPlayButtonStyle
 import org.sodahub.sodam.ui.readPlayMode
 import org.sodahub.sodam.ui.readQuality
 import org.sodahub.sodam.ui.readSavedScene
+import org.sodahub.sodam.ui.readSignerStore
 import org.sodahub.sodam.ui.readTheme
 import org.sodahub.sodam.ui.readThemeColor
 import org.sodahub.sodam.ui.readThemeStyle
 import org.sodahub.sodam.ui.readUiStyle
 import org.sodahub.sodam.ui.readUpdateProxy
 import org.sodahub.sodam.ui.readable
+import org.sodahub.sodam.ui.resolveActiveSigner
+import org.sodahub.sodam.ui.resolveAllSigners
+import org.sodahub.sodam.ui.signerHostLabel
 import org.sodahub.sodam.ui.themeColorLabel
 import org.sodahub.sodam.ui.themeLabel
+import org.sodahub.sodam.ui.toFfiEndpoints
 import org.sodahub.sodam.ui.uiStyleLabel
 import org.sodahub.sodam.ui.writeBackdropAlpha
 import org.sodahub.sodam.ui.writeBilibiliCookie
@@ -183,6 +196,7 @@ import org.sodahub.sodam.ui.writePageCount
 import org.sodahub.sodam.ui.writePlayButtonStyle
 import org.sodahub.sodam.ui.writePlayMode
 import org.sodahub.sodam.ui.writeSavedScene
+import org.sodahub.sodam.ui.writeSignerStore
 import org.sodahub.sodam.ui.writeTheme
 import org.sodahub.sodam.ui.writeThemeColor
 import org.sodahub.sodam.ui.writeThemeStyle
@@ -193,6 +207,8 @@ import uniffi.sodam_ffi.SodaClient
 import uniffi.sodam_ffi.SodaException
 import uniffi.sodam_ffi.Scene
 import uniffi.sodam_ffi.Track
+import uniffi.sodam_ffi.builtinSigners
+import uniffi.sodam_ffi.probeSigner
 
 @Volatile
 private var startupUpdateCheckedInProcess = false
@@ -252,7 +268,18 @@ fun SodamApp(
     bilibiliFallbackFile: String,
     bilibiliCookieFile: String,
     lyricOffsetsFile: String,
+    signersFile: String,
 ) {
+    val builtinSignerPresets = remember { runCatching { builtinSigners() }.getOrDefault(emptyList()) }
+    var signerStore by remember { mutableStateOf(readSignerStore(signersFile, builtinSignerPresets)) }
+    val allSigners = remember(builtinSignerPresets, signerStore) {
+        resolveAllSigners(builtinSignerPresets, signerStore)
+    }
+    val activeSigner = remember(builtinSignerPresets, signerStore) {
+        resolveActiveSigner(builtinSignerPresets, signerStore)
+    }
+    val signerProbeStates = remember { mutableStateMapOf<String, SignerProbeState>() }
+    var probingAllSigners by remember { mutableStateOf(false) }
     var themeMode by remember { mutableStateOf(readTheme(themeFile)) }
     var themeColor by remember { mutableStateOf(readThemeColor(themeColorFile)) }
     var paletteStyle by remember { mutableStateOf(readThemeStyle(themeStyleFile)) }
@@ -282,6 +309,23 @@ fun SodamApp(
         var account by remember { mutableStateOf<AccountInfo?>(null) }
         var tab by remember { mutableStateOf(RootTab.Home) }
         var page by remember { mutableStateOf<RootPage>(RootPage.Main) }
+        // 若运行期触发过签名服务自动故障转移，在查看设置时同步最新实际生效的节点标识与持久化。
+        LaunchedEffect(client, tab, page) {
+            val active = client ?: return@LaunchedEffect
+            if (tab == RootTab.Settings || page is RootPage.SettingDetail) {
+                val actualId = withContext(Dispatchers.IO) {
+                    runCatching { active.activeSignerId() }.getOrNull()
+                } ?: return@LaunchedEffect
+                if (actualId.isNotEmpty() &&
+                    actualId != signerStore.activeId &&
+                    allSigners.any { it.id == actualId }
+                ) {
+                    val synced = signerStore.copy(activeId = actualId)
+                    signerStore = synced
+                    withContext(Dispatchers.IO) { writeSignerStore(signersFile, synced) }
+                }
+            }
+        }
         var pageCount by remember { mutableStateOf(readPageCount(pagesFile)) }
         var playMode by remember {
             val restored = readPlayMode(playModeFile)
@@ -427,6 +471,11 @@ fun SodamApp(
                 withContext(Dispatchers.IO) {
                     created.setQualityPreference(readQuality(qualityFile))
                     created.setCacheLimit(readCacheLimit(cacheLimitFile))
+                    activeSigner?.let { entry ->
+                        runCatching {
+                            created.setSigners(allSigners.toFfiEndpoints(), entry.id)
+                        }
+                    }
                 }
                 // 「喜欢」写服务端：拿到 client 后挂上；登录校验后再异步拉一次已喜欢曲目。
                 LikedTracks.attach(created)
@@ -1060,11 +1109,144 @@ fun SodamApp(
                     qualityFile = qualityFile,
                     cacheLimitFile = cacheLimitFile,
                     pageCount = pageCount,
+                    signers = allSigners,
+                    activeSignerId = activeSigner?.id.orEmpty(),
+                    signerProbeStates = signerProbeStates,
+                    probingAllSigners = probingAllSigners,
                     bilibiliFallbackEnabled = bilibiliFallbackEnabled,
                     bilibiliCookieConfigured = bilibiliCookieConfigured,
                     backdropAlpha = backdropAlpha,
                     hapticLevel = hapticLevel,
                     playButtonStyle = playButtonStyle,
+                    onSelectSigner = { entry, reportStatus ->
+                        scope.launch {
+                            val ok = runCatching {
+                                withContext(Dispatchers.IO) {
+                                    active.setSigners(allSigners.toFfiEndpoints(), entry.id)
+                                }
+                            }.isSuccess
+                            if (ok) {
+                                val next = signerStore.copy(activeId = entry.id)
+                                signerStore = next
+                                withContext(Dispatchers.IO) { writeSignerStore(signersFile, next) }
+                                DebugLogger.i("Signer", "切换签名服务: ${signerHostLabel(entry.url)}")
+                                reportStatus("已切换至 ${signerHostLabel(entry.url)}")
+                            } else {
+                                reportStatus("切换失败：服务地址格式无效")
+                            }
+                        }
+                    },
+                    onProbeSigner = { entry ->
+                        if (signerProbeStates[entry.id] !is SignerProbeState.Testing) {
+                            signerProbeStates[entry.id] = SignerProbeState.Testing
+                            scope.launch {
+                                val result = withContext(Dispatchers.IO) {
+                                    probeSigner(entry.url, entry.token)
+                                }
+                                signerProbeStates[entry.id] = if (result.ok) {
+                                    SignerProbeState.Success(result.latencyMs)
+                                } else {
+                                    SignerProbeState.Failed(result.message)
+                                }
+                            }
+                        }
+                    },
+                    onProbeAllSigners = {
+                        if (!probingAllSigners && allSigners.isNotEmpty()) {
+                            probingAllSigners = true
+                            val targets = allSigners.toList()
+                            targets.forEach { signerProbeStates[it.id] = SignerProbeState.Testing }
+                            scope.launch {
+                                try {
+                                    coroutineScope {
+                                        targets.map { entry ->
+                                            async(Dispatchers.IO) {
+                                                val result = probeSigner(entry.url, entry.token)
+                                                entry.id to result
+                                            }
+                                        }.awaitAll()
+                                    }.forEach { (id, result) ->
+                                        signerProbeStates[id] = if (result.ok) {
+                                            SignerProbeState.Success(result.latencyMs)
+                                        } else {
+                                            SignerProbeState.Failed(result.message)
+                                        }
+                                    }
+                                } finally {
+                                    probingAllSigners = false
+                                }
+                            }
+                        }
+                    },
+                    onAddCustomSigner = { rawUrl, rawToken, reportStatus ->
+                        val cleanUrl = rawUrl.trim()
+                        val lower = cleanUrl.lowercase()
+                        when {
+                            !lower.startsWith("http://") && !lower.startsWith("https://") -> {
+                                reportStatus("服务地址必须以 http:// 或 https:// 开头")
+                                false
+                            }
+                            allSigners.any { it.url.trim().trimEnd('/') == cleanUrl.trimEnd('/') } -> {
+                                reportStatus("该签名服务地址已存在于列表中")
+                                false
+                            }
+                            else -> {
+                                val entry = SignerEntry(
+                                    id = createCustomSignerId(),
+                                    url = cleanUrl,
+                                    token = rawToken.trim(),
+                                    builtin = false,
+                                )
+                                val next = signerStore.copy(
+                                    customSigners = signerStore.customSigners + entry,
+                                )
+                                signerStore = next
+                                val updatedAll = resolveAllSigners(builtinSignerPresets, next)
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        writeSignerStore(signersFile, next)
+                                        runCatching {
+                                            active.setSigners(updatedAll.toFfiEndpoints(), next.activeId)
+                                        }
+                                    }
+                                    signerProbeStates[entry.id] = SignerProbeState.Testing
+                                    val result = withContext(Dispatchers.IO) {
+                                        probeSigner(entry.url, entry.token)
+                                    }
+                                    signerProbeStates[entry.id] = if (result.ok) {
+                                        SignerProbeState.Success(result.latencyMs)
+                                    } else {
+                                        SignerProbeState.Failed(result.message)
+                                    }
+                                }
+                                DebugLogger.i("Signer", "添加自定义签名服务: ${signerHostLabel(entry.url)}")
+                                reportStatus("已添加 ${signerHostLabel(entry.url)}")
+                                true
+                            }
+                        }
+                    },
+                    onDeleteCustomSigner = { entry, reportStatus ->
+                        val remaining = signerStore.customSigners.filterNot { it.id == entry.id }
+                        val deletingActive = signerStore.activeId == entry.id
+                        val fallbackId = builtinSignerPresets.firstOrNull()?.id ?: "builtin_default"
+                        val nextActiveId = if (deletingActive) fallbackId else signerStore.activeId
+                        val next = SignerStoreState(
+                            activeId = nextActiveId,
+                            customSigners = remaining,
+                        )
+                        signerStore = next
+                        signerProbeStates.remove(entry.id)
+                        val updatedAll = resolveAllSigners(builtinSignerPresets, next)
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                writeSignerStore(signersFile, next)
+                                runCatching {
+                                    active.setSigners(updatedAll.toFfiEndpoints(), next.activeId)
+                                }
+                            }
+                        }
+                        reportStatus("已删除 ${signerHostLabel(entry.url)}")
+                    },
                     onQualityChanged = {
                         controller?.sendCustomCommand(
                             SessionCommand(CMD_REFRESH_QUALITY, Bundle.EMPTY),
@@ -1366,6 +1548,21 @@ fun SodamApp(
                                     qualityFile = qualityFile,
                                     cacheLimitFile = cacheLimitFile,
                                     pageCount = pageCount,
+                                    signerSummary = run {
+                                        val entry = activeSigner
+                                        if (entry == null) {
+                                            "未配置"
+                                        } else {
+                                            val host = signerHostLabel(entry.url)
+                                            val tag = if (entry.builtin) "内置" else "自定义"
+                                            when (val p = signerProbeStates[entry.id]) {
+                                                is SignerProbeState.Success -> "$host · ${p.latencyMs} ms"
+                                                is SignerProbeState.Failed -> "$host · ${p.reason}"
+                                                SignerProbeState.Testing -> "$host · 测速中…"
+                                                else -> "$host · $tag"
+                                            }
+                                        }
+                                    },
                                     themeSummary = "${themeLabel(themeMode)} · ${uiStyleLabel(uiStyle)} · ${themeColorLabel(themeColor)} · ${paletteStyleLabel(paletteStyle)}",
                                     bilibiliFallbackEnabled = bilibiliFallbackEnabled,
                                     bilibiliCookieConfigured = bilibiliCookieConfigured,

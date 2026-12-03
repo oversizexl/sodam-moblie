@@ -66,6 +66,7 @@ class MainActivity : ComponentActivity() {
         val bilibiliFallbackFile = File(filesDir, "bilibili_fallback.txt").absolutePath
         val bilibiliCookieFile = File(filesDir, "bilibili_cookie.txt").absolutePath
         val lyricOffsetsFile = File(filesDir, "lyric_offsets.json").absolutePath
+        val signersFile = File(filesDir, "signers.json").absolutePath
         setContent {
             SodamApp(
                 deviceFile = deviceFile,
@@ -96,6 +97,7 @@ class MainActivity : ComponentActivity() {
                 bilibiliFallbackFile = bilibiliFallbackFile,
                 bilibiliCookieFile = bilibiliCookieFile,
                 lyricOffsetsFile = lyricOffsetsFile,
+                signersFile = signersFile,
             )
         }
     }

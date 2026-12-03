@@ -15,8 +15,11 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.sodahub.sodam.PlaybackMode
+import uniffi.sodam_ffi.SignerEndpoint
 import uniffi.sodam_ffi.Track
 import java.io.File
+import java.net.URI
+import java.util.UUID
 
 /** 首页推荐在服务端的标识：`scene_mode_id < 0` 且子队列为空。 */
 internal val HOME_RECOMMEND = -1L to ""
@@ -749,6 +752,127 @@ internal fun writeAllLyricOffsets(path: String, offsets: Map<String, Long>) {
         File(path).apply {
             parentFile?.mkdirs()
             writeText(obj.toString())
+        }
+    }
+}
+
+internal data class SignerEntry(
+    val id: String,
+    val url: String,
+    val token: String,
+    val builtin: Boolean,
+)
+
+internal data class SignerStoreState(
+    val activeId: String,
+    val customSigners: List<SignerEntry>,
+)
+
+internal sealed interface SignerProbeState {
+    data object Idle : SignerProbeState
+    data object Testing : SignerProbeState
+    data class Success(val latencyMs: Long) : SignerProbeState
+    data class Failed(val reason: String) : SignerProbeState
+}
+
+internal fun signerHostLabel(url: String): String {
+    val clean = url.trim()
+    val parsed = runCatching { URI(clean) }.getOrNull()
+    val host = parsed?.host?.takeIf { it.isNotBlank() }
+    if (host != null) {
+        return if (parsed.port > 0) "$host:${parsed.port}" else host
+    }
+    return clean
+        .removePrefix("https://")
+        .removePrefix("http://")
+        .substringBefore('/')
+        .ifBlank { clean }
+}
+
+internal fun maskSignerToken(token: String): String {
+    val clean = token.trim()
+    if (clean.isEmpty()) return "无 Token"
+    if (clean.length <= 4) return "Token ••••"
+    return "Token •••• ${clean.takeLast(4)}"
+}
+
+internal fun resolveAllSigners(
+    presets: List<SignerEndpoint>,
+    store: SignerStoreState,
+): List<SignerEntry> =
+    presets.map { preset ->
+        SignerEntry(
+            id = preset.id,
+            url = preset.url,
+            token = preset.token,
+            builtin = true,
+        )
+    } + store.customSigners
+
+internal fun List<SignerEntry>.toFfiEndpoints(): List<SignerEndpoint> =
+    map { SignerEndpoint(id = it.id, url = it.url, token = it.token) }
+
+internal fun resolveActiveSigner(
+    presets: List<SignerEndpoint>,
+    store: SignerStoreState,
+): SignerEntry? {
+    val all = resolveAllSigners(presets, store)
+    return all.firstOrNull { it.id == store.activeId } ?: all.firstOrNull()
+}
+
+internal fun createCustomSignerId(): String = "custom_${UUID.randomUUID().toString().take(8)}"
+
+internal fun readSignerStore(
+    path: String,
+    presets: List<SignerEndpoint>,
+): SignerStoreState {
+    val fallbackActiveId = presets.firstOrNull()?.id ?: "builtin_default"
+    val raw = runCatching { File(path).takeIf { it.isFile }?.readText()?.trim() }.getOrNull().orEmpty()
+    if (raw.isEmpty()) {
+        return SignerStoreState(activeId = fallbackActiveId, customSigners = emptyList())
+    }
+    return runCatching {
+        val obj = JSONObject(raw)
+        val arr = obj.optJSONArray("custom") ?: JSONArray()
+        val customs = buildList {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val id = item.optString("id").trim()
+                val url = item.optString("url").trim()
+                val token = item.optString("token").trim()
+                if (id.isNotEmpty() && url.isNotEmpty()) {
+                    add(SignerEntry(id = id, url = url, token = token, builtin = false))
+                }
+            }
+        }
+        val storedActive = obj.optString("active_id").trim()
+        val allIds = presets.map { it.id }.toSet() + customs.map { it.id }.toSet()
+        val validActive = if (storedActive in allIds) storedActive else fallbackActiveId
+        SignerStoreState(activeId = validActive, customSigners = customs)
+    }.getOrElse {
+        SignerStoreState(activeId = fallbackActiveId, customSigners = emptyList())
+    }
+}
+
+internal fun writeSignerStore(path: String, state: SignerStoreState) {
+    runCatching {
+        val arr = JSONArray()
+        state.customSigners.forEach { item ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", item.id)
+                    put("url", item.url)
+                    put("token", item.token)
+                },
+            )
+        }
+        val root = JSONObject().apply {
+            put("active_id", state.activeId)
+            put("custom", arr)
+        }
+        File(path).apply {
+            parentFile?.mkdirs()
+            writeText(root.toString())
         }
     }
 }

@@ -32,15 +32,22 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,6 +65,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -71,6 +80,7 @@ import uniffi.sodam_ffi.AccountInfo
 import uniffi.sodam_ffi.SodaClient
 
 enum class SettingsSection(val title: String) {
+    SignerService("签名服务"),
     AudioAndFeed("音频与刷新"),
     DownloadAndCache("下载与缓存"),
     AppearanceAndHaptic("外观与交互"),
@@ -87,6 +97,7 @@ fun SettingsScreen(
     qualityFile: String,
     cacheLimitFile: String,
     pageCount: Int,
+    signerSummary: String = "内置默认服务",
     themeSummary: String,
     bilibiliFallbackEnabled: Boolean = true,
     bilibiliCookieConfigured: Boolean = false,
@@ -138,6 +149,12 @@ fun SettingsScreen(
         // 2. 播放与内容
         SectionLabel("播放与内容")
         IslandCard(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
+            IslandNavRow(
+                title = "签名服务",
+                subtitle = signerSummary,
+                onClick = { onOpenSection(SettingsSection.SignerService) },
+            )
+            HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = dividerColor)
             IslandNavRow(
                 title = "音频与刷新",
                 subtitle = "$qualityLabel · 每次刷新加载 $pageCount 页",
@@ -203,17 +220,26 @@ fun SettingsScreen(
  * 二级设置详情页：根据 [section] 展示对应分类的完整设置项。
  */
 @Composable
-fun SettingsDetailScreen(
+internal fun SettingsDetailScreen(
     section: SettingsSection,
     client: SodaClient,
     qualityFile: String,
     cacheLimitFile: String,
     pageCount: Int,
+    signers: List<SignerEntry>,
+    activeSignerId: String,
+    signerProbeStates: Map<String, SignerProbeState>,
+    probingAllSigners: Boolean,
     bilibiliFallbackEnabled: Boolean,
     bilibiliCookieConfigured: Boolean,
     backdropAlpha: Float,
     hapticLevel: HapticLevel,
     playButtonStyle: PlayButtonStyle,
+    onSelectSigner: (SignerEntry, (String) -> Unit) -> Unit,
+    onProbeSigner: (SignerEntry) -> Unit,
+    onProbeAllSigners: () -> Unit,
+    onAddCustomSigner: (url: String, token: String, onStatus: (String) -> Unit) -> Boolean,
+    onDeleteCustomSigner: (SignerEntry, (String) -> Unit) -> Unit,
     onQualityChanged: () -> Unit,
     onPageCountChange: (Int) -> Unit,
     onBilibiliFallbackChange: (Boolean) -> Unit,
@@ -251,6 +277,21 @@ fun SettingsDetailScreen(
             Spacer(Modifier.height(6.dp))
 
             when (section) {
+                SettingsSection.SignerService -> SignerServiceDetail(
+                    signers = signers,
+                    activeSignerId = activeSignerId,
+                    probeStates = signerProbeStates,
+                    probingAll = probingAllSigners,
+                    onSelectSigner = { entry -> onSelectSigner(entry) { status = it } },
+                    onProbeSigner = onProbeSigner,
+                    onProbeAllSigners = onProbeAllSigners,
+                    onAddCustomSigner = { url, token ->
+                        onAddCustomSigner(url, token) { status = it }
+                    },
+                    onDeleteCustomSigner = { entry -> onDeleteCustomSigner(entry) { status = it } },
+                    onStatus = { status = it },
+                )
+
                 SettingsSection.AudioAndFeed -> AudioAndFeedDetail(
                     client = client,
                     qualityFile = qualityFile,
@@ -295,6 +336,370 @@ fun SettingsDetailScreen(
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(bottom = 16.dp),
+        )
+    }
+}
+
+@Composable
+private fun SignerServiceDetail(
+    signers: List<SignerEntry>,
+    activeSignerId: String,
+    probeStates: Map<String, SignerProbeState>,
+    probingAll: Boolean,
+    onSelectSigner: (SignerEntry) -> Unit,
+    onProbeSigner: (SignerEntry) -> Unit,
+    onProbeAllSigners: () -> Unit,
+    onAddCustomSigner: (url: String, token: String) -> Boolean,
+    onDeleteCustomSigner: (SignerEntry) -> Unit,
+    onStatus: (String) -> Unit,
+) {
+    var urlInput by remember { mutableStateOf("") }
+    var tokenInput by remember { mutableStateOf("") }
+    var showToken by remember { mutableStateOf(false) }
+
+    val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)
+
+    // 1. 签名服务选择列表（标题右侧带「全部测速」按钮）
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = "签名服务列表",
+            style = MaterialTheme.typography.labelLarge.copy(
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.4.sp,
+            ),
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+                .border(
+                    width = 0.8.dp,
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.4f),
+                    shape = RoundedCornerShape(14.dp),
+                )
+                .clickable(enabled = !probingAll && signers.isNotEmpty(), onClick = onProbeAllSigners)
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (probingAll) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.6.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Text(
+                    text = if (probingAll) "测速中…" else "全部测速",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+    }
+
+    IslandCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
+        if (signers.isEmpty()) {
+            Text(
+                text = "暂无可用签名服务，请在下方添加。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(8.dp),
+            )
+        } else {
+            signers.forEachIndexed { index, entry ->
+                val isCurrent = entry.id == activeSignerId
+                val probe = probeStates[entry.id] ?: SignerProbeState.Idle
+                SignerServiceRow(
+                    entry = entry,
+                    isCurrent = isCurrent,
+                    probeState = probe,
+                    onSelect = { onSelectSigner(entry) },
+                    onProbe = { onProbeSigner(entry) },
+                    onDelete = if (!entry.builtin) ({ onDeleteCustomSigner(entry) }) else null,
+                )
+                if (index != signers.lastIndex) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 4.dp),
+                        color = dividerColor,
+                    )
+                }
+            }
+        }
+    }
+
+    Text(
+        text = "点击列表项即可切换；当前服务异常时会自动使用下一个服务重试。",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+    )
+
+    Spacer(Modifier.height(10.dp))
+
+    // 2. 添加自定义签名服务
+    SectionLabel("添加自定义服务")
+    IslandCard {
+        OutlinedTextField(
+            value = urlInput,
+            onValueChange = { urlInput = it },
+            label = { Text("服务地址") },
+            placeholder = { Text("https://signer.example.com/sign") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = tokenInput,
+            onValueChange = { tokenInput = it },
+            label = { Text("Token") },
+            placeholder = { Text("请输入签名服务 Token（选填）") },
+            singleLine = true,
+            visualTransformation = if (showToken) {
+                VisualTransformation.None
+            } else {
+                PasswordVisualTransformation()
+            },
+            trailingIcon = {
+                TextButton(onClick = { showToken = !showToken }) {
+                    Text(
+                        text = if (showToken) "隐藏" else "显示",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(12.dp))
+        Button(
+            onClick = {
+                val trimmedUrl = urlInput.trim()
+                if (trimmedUrl.isEmpty()) {
+                    onStatus("请输入签名服务地址")
+                    return@Button
+                }
+                val added = onAddCustomSigner(trimmedUrl, tokenInput.trim())
+                if (added) {
+                    urlInput = ""
+                    tokenInput = ""
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("添加")
+        }
+    }
+}
+
+@Composable
+private fun SignerServiceRow(
+    entry: SignerEntry,
+    isCurrent: Boolean,
+    probeState: SignerProbeState,
+    onSelect: () -> Unit,
+    onProbe: () -> Unit,
+    onDelete: (() -> Unit)?,
+) {
+    val rowBg = if (isCurrent) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
+    } else {
+        Color.Transparent
+    }
+    val isTesting = probeState is SignerProbeState.Testing
+    val probeText = when (probeState) {
+        SignerProbeState.Idle -> "未测速"
+        SignerProbeState.Testing -> "测速中…"
+        is SignerProbeState.Success -> "${probeState.latencyMs} ms"
+        is SignerProbeState.Failed -> probeState.reason
+    }
+    val probeColor = when (probeState) {
+        SignerProbeState.Idle -> MaterialTheme.colorScheme.onSurfaceVariant
+        SignerProbeState.Testing -> MaterialTheme.colorScheme.primary
+        is SignerProbeState.Success -> Color(0xFF1F9D6B)
+        is SignerProbeState.Failed -> MaterialTheme.colorScheme.error
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(rowBg)
+            .clickable(onClick = onSelect)
+            .padding(horizontal = 8.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // 左侧对勾选中状态指示
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(
+                    if (isCurrent) MaterialTheme.colorScheme.primary else Color.Transparent,
+                )
+                .border(
+                    width = 1.4.dp,
+                    color = if (isCurrent) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant
+                    },
+                    shape = CircleShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (isCurrent) {
+                Icon(
+                    imageVector = Icons.Filled.Check,
+                    contentDescription = "当前选中",
+                    tint = MaterialTheme.colorScheme.onPrimary,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
+
+        Spacer(Modifier.width(10.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = signerHostLabel(entry.url),
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                SignerBadge(
+                    label = if (entry.builtin) "内置" else "自定义",
+                    highlighted = entry.builtin,
+                )
+            }
+
+            Spacer(Modifier.height(3.dp))
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = maskSignerToken(entry.token),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+                Text(
+                    text = "·",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    text = probeText,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = if (probeState is SignerProbeState.Success) {
+                            FontWeight.SemiBold
+                        } else {
+                            FontWeight.Normal
+                        },
+                    ),
+                    color = probeColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        Spacer(Modifier.width(8.dp))
+
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(12.dp))
+                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.78f))
+                .border(
+                    width = 0.8.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                .clickable(enabled = !isTesting, onClick = onProbe)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (isTesting) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 1.8.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            } else {
+                Text(
+                    text = "测速",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+
+        if (onDelete != null) {
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.size(32.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "删除自定义服务",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SignerBadge(
+    label: String,
+    highlighted: Boolean,
+) {
+    val bg = if (highlighted) {
+        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
+    } else {
+        MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
+    }
+    val fg = if (highlighted) {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .border(
+                width = if (highlighted) 0.dp else 0.7.dp,
+                color = if (highlighted) Color.Transparent else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                shape = RoundedCornerShape(6.dp),
+            )
+            .padding(horizontal = 6.dp, vertical = 1.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+            color = fg,
+            maxLines = 1,
         )
     }
 }

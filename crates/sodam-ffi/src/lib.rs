@@ -9,17 +9,23 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use libresoda::model::{QRLoginStatus, Song};
 use libresoda::soda::download::song_track_id;
 use libresoda::soda::media_ref::MediaRef;
 use libresoda::soda::qr_login::QrDevice;
-use libresoda::soda::signature::HttpSignature;
+use libresoda::soda::signature::{
+    sign_request_with_headers, HttpSignature, SignRequest, SignResponse, SignatureProvider,
+};
 use libresoda::soda::track::build_song_from_track;
 use libresoda::soda::types::build_image_url;
 use libresoda::soda::user_playlist::fetch_pc_me;
 use libresoda::Soda;
-use sodam_core::config::{DEFAULT_SIGNER_TOKEN, DEFAULT_SIGNER_URL};
+use sodam_core::config::{
+    BUILTIN_COMMUNITY_SIGNER_TOKEN, BUILTIN_COMMUNITY_SIGNER_URL, DEFAULT_SIGNER_TOKEN,
+    DEFAULT_SIGNER_URL,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -253,6 +259,222 @@ pub struct LyricLine {
     pub text: String,
 }
 
+/// 签名服务条目（内置节点与自定义节点共用结构）。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SignerEndpoint {
+    pub id: String,
+    pub url: String,
+    pub token: String,
+}
+
+/// 签名服务连通性与耗时探测结果。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SignerProbeResult {
+    pub ok: bool,
+    pub latency_ms: i64,
+    pub message: String,
+}
+
+struct FailoverState {
+    targets: Vec<SignerEndpoint>,
+    active_index: usize,
+}
+
+/// 支持故障自动顺延切换的签名器：首选节点异常时依次用后续节点重试，并将活跃节点切换为命中的可用节点。
+struct FailoverSignature {
+    state: Mutex<FailoverState>,
+}
+
+impl FailoverSignature {
+    fn new(targets: Vec<SignerEndpoint>, active_id: &str) -> Self {
+        let active_index = targets.iter().position(|t| t.id == active_id).unwrap_or(0);
+        Self {
+            state: Mutex::new(FailoverState {
+                targets,
+                active_index,
+            }),
+        }
+    }
+
+    fn update(&self, targets: Vec<SignerEndpoint>, active_id: &str) {
+        let active_index = targets.iter().position(|t| t.id == active_id).unwrap_or(0);
+        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        guard.targets = targets;
+        guard.active_index = active_index;
+    }
+
+    fn active_id(&self) -> String {
+        let guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        guard
+            .targets
+            .get(guard.active_index)
+            .map(|t| t.id.clone())
+            .unwrap_or_default()
+    }
+
+    fn sign_with<F>(&self, mut attempt: F) -> libresoda::Result<SignResponse>
+    where
+        F: FnMut(&SignerEndpoint) -> libresoda::Result<SignResponse>,
+    {
+        let (snapshot, start_idx) = {
+            let guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            (guard.targets.clone(), guard.active_index)
+        };
+        if snapshot.is_empty() {
+            return Err(libresoda::SodaError::invalid_input(
+                "signer error: 未配置可用签名服务",
+            ));
+        }
+        let start = start_idx.min(snapshot.len() - 1);
+        let mut first_err = None;
+        for offset in 0..snapshot.len() {
+            let idx = (start + offset) % snapshot.len();
+            let target = &snapshot[idx];
+            match attempt(target) {
+                Ok(resp) => {
+                    if offset > 0 {
+                        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+                        if let Some(new_idx) = guard.targets.iter().position(|t| t.id == target.id)
+                        {
+                            guard.active_index = new_idx;
+                        }
+                    }
+                    return Ok(resp);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        Err(first_err
+            .unwrap_or_else(|| libresoda::SodaError::http("signer error: 所有签名服务均不可用")))
+    }
+}
+
+impl SignatureProvider for FailoverSignature {
+    fn sign(&self, request: &SignRequest) -> libresoda::Result<SignResponse> {
+        self.sign_with(|target| {
+            HttpSignature::new(&target.url)
+                .with_token(&target.token)
+                .sign(request)
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        "http-failover"
+    }
+}
+
+fn normalize_signer_url(raw: &str) -> Result<String, SodaError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SodaError::Internal {
+            reason: "签名服务地址不能为空".to_string(),
+        });
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(SodaError::Internal {
+            reason: "签名服务地址必须以 http:// 或 https:// 开头".to_string(),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+fn classify_signer_probe_error(err: &libresoda::SodaError) -> String {
+    let detail = err.to_string();
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("unauthorized") || lower.contains("bad token") || detail.contains("401") {
+        "Token 鉴权失败".to_string()
+    } else if detail.contains("403") {
+        "访问受限 (403)".to_string()
+    } else if detail.contains("404") {
+        "接口路径不存在 (404)".to_string()
+    } else if detail.contains("500") || detail.contains("502") || detail.contains("503") {
+        "签名计算失败 (5xx)".to_string()
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "连接超时".to_string()
+    } else if lower.contains("dns")
+        || lower.contains("failed to lookup")
+        || lower.contains("connection refused")
+        || lower.contains("connect")
+    {
+        "无法连接服务".to_string()
+    } else {
+        "服务不可用".to_string()
+    }
+}
+
+fn build_signer_probe_request() -> SignRequest {
+    let headers = [
+        (
+            "User-Agent".to_string(),
+            "LunaPC/3.8.0(467160162)".to_string(),
+        ),
+        (
+            "Content-Type".to_string(),
+            "application/json; charset=utf-8".to_string(),
+        ),
+    ];
+    sign_request_with_headers(
+        "https://api.qishui.com/luna/pc/track_v2?aid=386088",
+        "POST",
+        r#"{"track_id":"1","media_type":"track"}"#,
+        &headers,
+    )
+}
+
+/// 返回内置签名服务列表，保持与桌面端配置常量一致。
+#[uniffi::export]
+pub fn builtin_signers() -> Vec<SignerEndpoint> {
+    vec![
+        SignerEndpoint {
+            id: "builtin_default".to_string(),
+            url: DEFAULT_SIGNER_URL.to_string(),
+            token: DEFAULT_SIGNER_TOKEN.to_string(),
+        },
+        SignerEndpoint {
+            id: "builtin_community".to_string(),
+            url: BUILTIN_COMMUNITY_SIGNER_URL.to_string(),
+            token: BUILTIN_COMMUNITY_SIGNER_TOKEN.to_string(),
+        },
+    ]
+}
+
+/// 对指定签名服务发一次轻量化签名探测请求，用于验证可达性、Token 鉴权并测算耗时。
+#[uniffi::export]
+pub fn probe_signer(url: String, token: String) -> SignerProbeResult {
+    let clean_url = match normalize_signer_url(&url) {
+        Ok(u) => u,
+        Err(err) => {
+            return SignerProbeResult {
+                ok: false,
+                latency_ms: -1,
+                message: err.to_string(),
+            };
+        }
+    };
+    let provider = HttpSignature::new(clean_url)
+        .timeout_ms(8_000)
+        .with_token(token.trim());
+    let req = build_signer_probe_request();
+    let started = Instant::now();
+    match provider.sign(&req) {
+        Ok(_) => SignerProbeResult {
+            ok: true,
+            latency_ms: started.elapsed().as_millis().max(1) as i64,
+            message: "可用".to_string(),
+        },
+        Err(err) => SignerProbeResult {
+            ok: false,
+            latency_ms: -1,
+            message: classify_signer_probe_error(&err),
+        },
+    }
+}
+
 #[derive(serde::Deserialize, Default)]
 struct PcWebSearchResponse {
     #[serde(default)]
@@ -375,6 +597,7 @@ fn song_from_track_json(track: &serde_json::Value) -> Option<Song> {
 pub struct SodaClient {
     soda: Arc<Soda>,
     cache_dir: PathBuf,
+    signer: Arc<FailoverSignature>,
     /// 最近一次搜索/歌单里的曲目。`resolve_track` 靠它拿到完整 `Song`。
     songs: Mutex<HashMap<String, Song>>,
     /// 听歌模式变动不频繁，缓存一次，避免每次点开都等网络。
@@ -421,10 +644,9 @@ impl SodaClient {
         let soda = Soda::new("");
         // 装上 HttpLogin：它负责在 127.0.0.1 起验证页服务并代发页面请求。
         soda.enable_http_login();
-        // 搜索/取流需要应用签名；沿用桌面端的内置签名服务。
-        soda.set_signature_provider(Arc::new(
-            HttpSignature::new(DEFAULT_SIGNER_URL).with_token(DEFAULT_SIGNER_TOKEN),
-        ));
+        // 搜索/取流需要应用签名；默认装入内置列表，主节点异常时自动顺延至下一个签名服务。
+        let signer = Arc::new(FailoverSignature::new(builtin_signers(), "builtin_default"));
+        soda.set_signature_provider(Arc::clone(&signer) as Arc<dyn SignatureProvider>);
         let device = load_or_generate_device(Path::new(&device_file)).map_err(|err| {
             SodaError::Internal {
                 reason: format!("登录设备身份读写失败: {err}"),
@@ -438,6 +660,7 @@ impl SodaClient {
         Ok(Arc::new(Self {
             soda: Arc::new(soda),
             cache_dir,
+            signer,
             songs: Mutex::new(HashMap::new()),
             scenes_cache: Mutex::new(None),
             recommend_counter: Mutex::new(0),
@@ -1123,6 +1346,35 @@ impl SodaClient {
             .lock()
             .unwrap_or_else(|err| err.into_inner()) = None;
     }
+
+    /// 更新有序签名服务列表并指定首选节点；当首选节点异常时自动顺延尝试下一个节点。
+    pub fn set_signers(
+        &self,
+        endpoints: Vec<SignerEndpoint>,
+        active_id: String,
+    ) -> Result<(), SodaError> {
+        let mut normalized = Vec::with_capacity(endpoints.len());
+        for ep in endpoints {
+            let clean_url = normalize_signer_url(&ep.url)?;
+            normalized.push(SignerEndpoint {
+                id: ep.id,
+                url: clean_url,
+                token: ep.token.trim().to_string(),
+            });
+        }
+        if normalized.is_empty() {
+            return Err(SodaError::Internal {
+                reason: "至少需要保留一个签名服务".to_string(),
+            });
+        }
+        self.signer.update(normalized, &active_id);
+        Ok(())
+    }
+
+    /// 返回当前实际使用的签名服务 id（如发生故障自动切换，会反映切换后的节点）。
+    pub fn active_signer_id(&self) -> String {
+        self.signer.active_id()
+    }
 }
 
 impl SodaClient {
@@ -1491,5 +1743,99 @@ mod tests {
             )),
             SodaError::Network { .. }
         ));
+    }
+
+    #[test]
+    fn builtin_signers_expose_both_https_presets() {
+        let presets = builtin_signers();
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0].url, DEFAULT_SIGNER_URL);
+        assert_eq!(presets[1].url, BUILTIN_COMMUNITY_SIGNER_URL);
+        assert!(presets.iter().all(|p| !p.token.is_empty()));
+    }
+
+    #[test]
+    fn normalize_signer_url_rejects_empty_and_missing_scheme() {
+        assert!(normalize_signer_url("   ").is_err());
+        assert!(normalize_signer_url("signer.example.com/sign").is_err());
+        assert_eq!(
+            normalize_signer_url("  https://signer.example.com/sign  ").unwrap(),
+            "https://signer.example.com/sign"
+        );
+    }
+
+    #[test]
+    fn failover_signature_switches_to_next_healthy_endpoint() {
+        let endpoints = vec![
+            SignerEndpoint {
+                id: "s1".to_string(),
+                url: "https://s1.example/sign".to_string(),
+                token: "t1".to_string(),
+            },
+            SignerEndpoint {
+                id: "s2".to_string(),
+                url: "https://s2.example/sign".to_string(),
+                token: "t2".to_string(),
+            },
+            SignerEndpoint {
+                id: "s3".to_string(),
+                url: "https://s3.example/sign".to_string(),
+                token: "t3".to_string(),
+            },
+        ];
+        let failover = FailoverSignature::new(endpoints, "s2");
+        let mut tried = Vec::new();
+        let res = failover.sign_with(|ep| {
+            tried.push(ep.id.clone());
+            if ep.id == "s3" {
+                let mut resp = SignResponse::default();
+                resp.headers
+                    .insert("x-helios".to_string(), "ok-from-s3".to_string());
+                Ok(resp)
+            } else {
+                Err(libresoda::SodaError::http("signer error: down"))
+            }
+        });
+        assert!(res.is_ok());
+        // 选中 s2 失败 -> 自动尝试下一个 s3 成功并切换活跃节点到 s3
+        assert_eq!(tried, vec!["s2", "s3"]);
+        assert_eq!(failover.active_id(), "s3");
+
+        // 下次请求直接从切换后的 s3 开始，不再先撞已故障节点
+        let mut second_tried = Vec::new();
+        let second = failover.sign_with(|ep| {
+            second_tried.push(ep.id.clone());
+            let mut resp = SignResponse::default();
+            resp.headers
+                .insert("x-helios".to_string(), "ok-from-s3".to_string());
+            Ok(resp)
+        });
+        assert!(second.is_ok());
+        assert_eq!(second_tried, vec!["s3"]);
+    }
+
+    #[test]
+    fn failover_signature_returns_error_when_all_fail() {
+        let endpoints = builtin_signers();
+        let failover = FailoverSignature::new(endpoints, "builtin_default");
+        let mut tried = Vec::new();
+        let res = failover.sign_with(|ep| {
+            tried.push(ep.id.clone());
+            Err(libresoda::SodaError::http("signer error: timeout"))
+        });
+        assert!(res.is_err());
+        assert_eq!(tried, vec!["builtin_default", "builtin_community"]);
+        assert_eq!(failover.active_id(), "builtin_default");
+    }
+
+    #[test]
+    fn probe_sign_request_uses_qishui_track_v2_post() {
+        let req = build_signer_probe_request();
+        assert_eq!(req.method, "POST");
+        assert!(req
+            .url
+            .starts_with("https://api.qishui.com/luna/pc/track_v2"));
+        assert!(req.headers.contains_key("User-Agent"));
+        assert!(req.headers.contains_key("Content-Type"));
     }
 }

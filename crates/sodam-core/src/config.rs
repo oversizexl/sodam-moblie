@@ -261,6 +261,10 @@ pub const DEFAULT_SIGNER_URL: &str = "https://signer.lingchuanbio.com/sign";
 /// 上面那台服务的 token（等同取流能力，别外传；换服务时在设置里替换）。
 pub const DEFAULT_SIGNER_TOKEN: &str = "b356ad402bc31ee9e5a99cfdbf41eaa39961a562251c3359";
 
+/// 社区提供的备用内置签名服务。
+pub const BUILTIN_COMMUNITY_SIGNER_URL: &str = "https://signer.xxx91n.com/sign";
+pub const BUILTIN_COMMUNITY_SIGNER_TOKEN: &str = "79a91f8685c343e2cc6ade18ada6ccaadcd17578cf1cea59";
+
 /// 换服务前的那台内置实例，2026-10 起已下线。
 /// 老版本的默认值会落进 config.json，所以读取时要把它们迁到当前默认值，
 /// 否则老用户会一直指着一台死掉的服务。
