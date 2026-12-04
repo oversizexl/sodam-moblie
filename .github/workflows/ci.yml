@@ -18,6 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Install Linux audio build deps
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy,rustfmt
@@ -41,6 +44,55 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Set up Rust (with Android target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Set up Android NDK
+        run: |
+          set -e
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            if command -v sdkmanager >/dev/null 2>&1; then
+              SDKM_REAL="$(readlink -f "$(command -v sdkmanager)")"
+              SDK_ROOT="$(dirname "$(dirname "$(dirname "$(dirname "$SDKM_REAL")")")")"
+            elif [ -d "/usr/local/lib/android/sdk" ]; then
+              SDK_ROOT="/usr/local/lib/android/sdk"
+            fi
+          fi
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "未找到 Android SDK 根目录" >&2
+            exit 1
+          fi
+
+          SDKM="$(command -v sdkmanager || echo "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "$SDKM" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          NDK_VERSION=27.0.12077973
+          yes | "$SDKM" --sdk_root="$SDK_ROOT" "ndk;$NDK_VERSION" >/dev/null
+
+          NDK_DIR="$SDK_ROOT/ndk/$NDK_VERSION"
+          if [ ! -f "$NDK_DIR/source.properties" ]; then
+            echo "NDK 安装异常: $NDK_DIR/source.properties 不存在" >&2
+            exit 1
+          fi
+
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+            echo "ANDROID_NDK_HOME=$NDK_DIR"
+            echo "ANDROID_NDK_ROOT=$NDK_DIR"
+          } >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK_ROOT" > android/local.properties
+
+      - name: Build native FFI (arm64-v8a)
+        run: |
+          chmod +x scripts/android-ffi.sh
+          scripts/android-ffi.sh arm64-v8a debug
 
       - name: Compile Debug APK
         working-directory: android
