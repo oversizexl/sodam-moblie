@@ -53,7 +53,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -171,7 +170,6 @@ internal fun PlayerHomeScreen(
     onSelectMode: (PlaybackMode) -> Unit,
     onLoadMore: () -> Unit,
     onRefresh: () -> Unit,
-    onOpenSearch: () -> Unit,
     onOpenAlbumForTrack: (Track) -> Unit = {},
     onOpenArtistForTrack: (Track) -> Unit = {},
     onOpenSettings: () -> Unit = {},
@@ -404,22 +402,6 @@ internal fun PlayerHomeScreen(
                         }
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
-                            .bounceClick(scaleDown = 0.9f, onClick = onOpenSearch),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            Icons.Filled.Search,
-                            contentDescription = "搜索",
-                            modifier = Modifier.size(19.dp),
-                            tint = MaterialTheme.colorScheme.onSurface,
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
                     Box(
                         modifier = Modifier
                             .size(36.dp)

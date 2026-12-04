@@ -1,57 +1,40 @@
 package org.sodahub.sodam
 
 import android.content.ComponentName
-import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
-import com.kyant.backdrop.drawBackdrop
-import com.kyant.backdrop.effects.blur
-import com.kyant.backdrop.effects.lens
-import com.kyant.backdrop.effects.vibrancy
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -122,6 +105,7 @@ import org.sodahub.sodam.ui.DiscoverScreen
 import org.sodahub.sodam.ui.DiscoverState
 import org.sodahub.sodam.ui.HOME_RECOMMEND
 import org.sodahub.sodam.ui.LikedTracks
+import org.sodahub.sodam.ui.LiquidGlassBottomBar
 import org.sodahub.sodam.ui.LoginScreen
 import org.sodahub.sodam.ui.LyricsCache
 import org.sodahub.sodam.ui.isSessionExpiredError
@@ -135,6 +119,7 @@ import org.sodahub.sodam.ui.RadioScreen
 import org.sodahub.sodam.ui.RadioStation
 import org.sodahub.sodam.ui.ReleaseCheckResult
 import org.sodahub.sodam.ui.SearchScreen
+import org.sodahub.sodam.ui.SearchState
 import org.sodahub.sodam.ui.SettingsDetailScreen
 import org.sodahub.sodam.ui.SettingsScreen
 import org.sodahub.sodam.ui.SettingsSection
@@ -226,6 +211,7 @@ private var startupUpdateCheckedInProcess = false
 
 private enum class RootTab(val label: String) {
     Home("首页"),
+    Search("搜索"),
     Discover("发现"),
     Settings("设置"),
     Debug("调试"),
@@ -239,7 +225,6 @@ private sealed interface RootPage {
     data class SettingDetail(val section: SettingsSection) : RootPage
     data object Radio : RootPage
     data class RadioPlayer(val fromRadioList: Boolean = false) : RootPage
-    data object Search : RootPage
     data class TrackAlbumLookup(val track: Track) : RootPage
     data class TrackArtistLookup(val track: Track) : RootPage
 }
@@ -345,6 +330,7 @@ fun SodamApp(
         }
         var savedScene by remember { mutableStateOf(readSavedScene(sceneFile)) }
         val discoverState = remember { DiscoverState() }
+        val searchState = remember { SearchState() }
         val scope = rememberCoroutineScope()
 
         var controller by remember { mutableStateOf<MediaController?>(null) }
@@ -1387,18 +1373,6 @@ fun SodamApp(
                     }
                 }
 
-                RootPage.Search -> SearchScreen(
-                    client = active,
-                    scope = scope,
-                    onBack = { page = RootPage.Main },
-                    onPlay = { queue, index ->
-                        // 搜索/详情页的队列播完后继续接首页推荐，别在最后一首停住。
-                        startPlay(queue, index, HOME_RECOMMEND)
-                        page = RootPage.Main
-                        tab = RootTab.Home
-                    },
-                )
-
                 is RootPage.TrackAlbumLookup -> TrackLinkDetailScreen(
                     client = active,
                     track = currentPage.track,
@@ -1434,7 +1408,11 @@ fun SodamApp(
                     val hasMiniPlayer = miniRadio != null || miniTrack != null
                     val homeBottomInset = (if (isCleanMode) 76.dp else 82.dp) + navBarInsetsBottom
                     val subPageBottomInset = (if (hasMiniPlayer) 156.dp else 88.dp) + navBarInsetsBottom
-                    val navBackdrop = rememberLayerBackdrop()
+                    val navBackgroundColor = MaterialTheme.colorScheme.background
+                    val navBackdrop = rememberLayerBackdrop {
+                        drawRect(navBackgroundColor)
+                        drawContent()
+                    }
 
                     Box(Modifier.fillMaxSize()) {
                         Crossfade(
@@ -1501,7 +1479,6 @@ fun SodamApp(
                                     },
                                     onLoadMore = { loadMoreQueue(active) },
                                     onRefresh = { refreshHome(active) },
-                                    onOpenSearch = { page = RootPage.Search },
                                     onOpenAlbumForTrack = { t -> page = RootPage.TrackAlbumLookup(t) },
                                     onOpenArtistForTrack = { t -> page = RootPage.TrackArtistLookup(t) },
                                     onOpenSettings = { tab = RootTab.Settings },
@@ -1533,6 +1510,26 @@ fun SodamApp(
                                     onOpenLogin = { page = RootPage.Login },
                                     activeRadioName = activeRadio?.name,
                                     onOpenRadioControl = { page = RootPage.RadioPlayer(fromRadioList = false) },
+                                )
+
+                                RootTab.Search -> SearchScreen(
+                                    client = active,
+                                    scope = scope,
+                                    state = searchState,
+                                    bottomInset = subPageBottomInset,
+                                    currentTrackId = if (isRadioActive) null else currentTrack?.id,
+                                    isPlaying = musicIsPlaying,
+                                    scenes = scenes,
+                                    onSelectScene = { scene ->
+                                        selectScene(scene)
+                                        tab = RootTab.Home
+                                    },
+                                    onOpenRadio = { page = RootPage.Radio },
+                                    onPlay = { queue, index ->
+                                        // 搜索/详情页的队列播完后继续接首页推荐，别在最后一首停住。
+                                        startPlay(queue, index, HOME_RECOMMEND)
+                                        tab = RootTab.Home
+                                    },
                                 )
 
                                 RootTab.Discover -> DiscoverScreen(
@@ -1698,15 +1695,19 @@ fun SodamApp(
                             val navTabs = if (debugMode) {
                                 RootTab.entries
                             } else {
-                                listOf(RootTab.Home, RootTab.Discover, RootTab.Settings)
+                                listOf(RootTab.Home, RootTab.Search, RootTab.Discover, RootTab.Settings)
                             }
                             if (isCleanMode) {
-                                FloatingCleanNavBar(
-                                    current = tab,
-                                    tabs = navTabs,
+                                LiquidGlassBottomBar(
+                                    items = navTabs,
+                                    selectedIndex = navTabs.indexOf(tab).coerceAtLeast(0),
                                     backdrop = navBackdrop,
-                                    onSelect = { tab = it },
-                                    modifier = Modifier.padding(horizontal = 28.dp, vertical = 10.dp),
+                                    labelOf = { it.label },
+                                    onSelect = { idx -> tab = navTabs[idx] },
+                                    icon = { item, tint, iconModifier ->
+                                        NavTabIcon(tabItem = item, tint = tint, modifier = iconModifier)
+                                    },
+                                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 14.dp),
                                 )
                             } else {
                                 MaterialFixedNavBar(
@@ -1862,6 +1863,12 @@ private fun NavTabIcon(
             modifier = modifier,
             tint = tint,
         )
+        RootTab.Search -> Icon(
+            imageVector = Icons.Filled.Search,
+            contentDescription = tabItem.label,
+            modifier = modifier,
+            tint = tint,
+        )
         RootTab.Discover -> Icon(
             painter = painterResource(R.drawable.ic_discover),
             contentDescription = tabItem.label,
@@ -1880,223 +1887,6 @@ private fun NavTabIcon(
             modifier = modifier,
             tint = tint,
         )
-    }
-}
-
-@Composable
-private fun FloatingCleanNavBar(
-    current: RootTab,
-    tabs: List<RootTab>,
-    backdrop: Backdrop,
-    onSelect: (RootTab) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val selectedIndex = tabs.indexOf(current).coerceAtLeast(0)
-    val haptic = LocalHapticFeedback.current
-    val density = LocalDensity.current
-    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val hasBlurSupport = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-
-    // 浅色/深色玻璃表面着色：Android 12+ 配合真实模糊与折射用低透明玻璃感，低版本提高兜底遮罩保证文字可读
-    val glassSurfaceTint = when {
-        hasBlurSupport && isDark -> Color(0xFF14181F).copy(alpha = 0.42f)
-        hasBlurSupport && !isDark -> Color(0xFFFAFAFC).copy(alpha = 0.36f)
-        isDark -> MaterialTheme.colorScheme.surface.copy(alpha = 0.88f)
-        else -> MaterialTheme.colorScheme.surface.copy(alpha = 0.86f)
-    }
-    val rimBorderBrush = Brush.verticalGradient(
-        colors = if (isDark) {
-            listOf(Color.White.copy(alpha = 0.28f), Color.White.copy(alpha = 0.08f))
-        } else {
-            listOf(Color.White.copy(alpha = 0.72f), Color.White.copy(alpha = 0.24f))
-        },
-    )
-
-    var barWidthPx by remember { mutableIntStateOf(1) }
-    var isDragging by remember { mutableStateOf(false) }
-    var dragPointerX by remember { mutableFloatStateOf(0f) }
-    val latestCurrent by rememberUpdatedState(current)
-    val latestOnSelect by rememberUpdatedState(onSelect)
-
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(60.dp)
-            .drawBackdrop(
-                backdrop = backdrop,
-                shape = { CircleShape },
-                effects = {
-                    vibrancy()
-                    blur(8f.dp.toPx())
-                    lens(16f.dp.toPx(), 32f.dp.toPx())
-                },
-                onDrawSurface = {
-                    drawRect(glassSurfaceTint)
-                },
-            )
-            .border(
-                width = 0.9.dp,
-                brush = rimBorderBrush,
-                shape = CircleShape,
-            ),
-    ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(4.dp)
-                .onSizeChanged { barWidthPx = it.width.coerceAtLeast(1) }
-                // 关键修复：key 只绑定 tabs.size，绝不绑定 current，避免切换 Tab 时重启手势协程导致卡死！
-                .pointerInput(tabs.size) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        val startX = down.position.x
-                        dragPointerX = startX
-                        try {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!change.pressed) {
-                                    val targetIdx = ((change.position.x / barWidthPx.toFloat()) * tabs.size)
-                                        .toInt()
-                                        .coerceIn(0, tabs.lastIndex)
-                                    if (tabs[targetIdx] != latestCurrent) {
-                                        latestOnSelect(tabs[targetIdx])
-                                    }
-                                    break
-                                }
-                                val dx = kotlin.math.abs(change.position.x - startX)
-                                val heldMs = change.uptimeMillis - down.uptimeMillis
-                                if (isDragging || dx > 8f || heldMs > 120L) {
-                                    if (!isDragging) {
-                                        isDragging = true
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    }
-                                    dragPointerX = change.position.x.coerceIn(0f, barWidthPx.toFloat())
-                                    val hoverIdx = ((dragPointerX / barWidthPx.toFloat()) * tabs.size)
-                                        .toInt()
-                                        .coerceIn(0, tabs.lastIndex)
-                                    if (tabs[hoverIdx] != latestCurrent) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        latestOnSelect(tabs[hoverIdx])
-                                    }
-                                    change.consume()
-                                }
-                            }
-                        } finally {
-                            isDragging = false
-                        }
-                    }
-                },
-        ) {
-            val slotWidth = maxWidth / tabs.size
-            val targetOffset = if (isDragging) {
-                val fingerDp = with(density) { dragPointerX.toDp() }
-                (fingerDp - slotWidth / 2).coerceIn(0.dp, maxWidth - slotWidth)
-            } else {
-                slotWidth * selectedIndex
-            }
-            val indicatorOffset by animateDpAsState(
-                targetValue = targetOffset,
-                animationSpec = if (isDragging) {
-                    spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessHigh)
-                } else {
-                    spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow)
-                },
-                label = "nav_indicator_x",
-            )
-            // 拖拽切换时产生水滴形变张力（横向微延展、纵向微收束），松手弹性回位
-            val indicatorScaleX by animateFloatAsState(
-                targetValue = if (isDragging) 1.09f else 1f,
-                animationSpec = spring(dampingRatio = 0.58f, stiffness = Spring.StiffnessMedium),
-                label = "nav_indicator_scale_x",
-            )
-            val indicatorScaleY by animateFloatAsState(
-                targetValue = if (isDragging) 0.94f else 1f,
-                animationSpec = spring(dampingRatio = 0.58f, stiffness = Spring.StiffnessMedium),
-                label = "nav_indicator_scale_y",
-            )
-
-            val primary = MaterialTheme.colorScheme.primary
-            val pillBrush = Brush.verticalGradient(
-                colors = if (isDark) {
-                    listOf(
-                        primary.copy(alpha = if (isDragging) 0.34f else 0.24f),
-                        primary.copy(alpha = if (isDragging) 0.20f else 0.14f),
-                    )
-                } else {
-                    listOf(
-                        Color.White.copy(alpha = if (isDragging) 0.65f else 0.54f),
-                        primary.copy(alpha = if (isDragging) 0.28f else 0.20f),
-                    )
-                },
-            )
-            val pillRimColor = if (isDark) {
-                Color.White.copy(alpha = if (isDragging) 0.36f else 0.20f)
-            } else {
-                Color.White.copy(alpha = if (isDragging) 0.88f else 0.72f)
-            }
-
-            // 液态玻璃滑动高亮水滴胶囊
-            Box(
-                modifier = Modifier
-                    .offset(x = indicatorOffset)
-                    .width(slotWidth)
-                    .fillMaxHeight()
-                    .graphicsLayer {
-                        scaleX = indicatorScaleX
-                        scaleY = indicatorScaleY
-                    }
-                    .clip(CircleShape)
-                    .background(pillBrush)
-                    .border(
-                        width = 0.8.dp,
-                        color = pillRimColor,
-                        shape = CircleShape,
-                    ),
-            )
-
-            // 前景图标与标签：浅色透明玻璃底上略压深主题色以保证清晰对比度
-            val selectedContentColor = if (!isDark && primary.luminance() > 0.35f) {
-                lerp(primary, Color.Black, 0.34f)
-            } else {
-                primary
-            }
-            val unselectedContentColor = MaterialTheme.colorScheme.onSurface.copy(
-                alpha = if (isDark) 0.74f else 0.72f,
-            )
-
-            Row(modifier = Modifier.fillMaxSize()) {
-                tabs.forEach { tabItem ->
-                    val selected = current == tabItem
-                    val tint by animateColorAsState(
-                        targetValue = if (selected) selectedContentColor else unselectedContentColor,
-                        label = "clean_tab_tint",
-                    )
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight(),
-                        verticalArrangement = Arrangement.Center,
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        NavTabIcon(
-                            tabItem = tabItem,
-                            tint = tint,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = tabItem.label,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 10.5.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            ),
-                            color = tint,
-                        )
-                    }
-                }
-            }
-        }
     }
 }
 
