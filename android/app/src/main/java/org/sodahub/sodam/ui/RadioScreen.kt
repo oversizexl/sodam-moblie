@@ -109,7 +109,8 @@ internal fun RadioDiscoverSection(
 ) {
     val favorites = RadioRepository.favorites
     val featured = RadioRepository.featuredStations
-    val lastStation = RadioRepository.lastStation
+    // 仅在进入发现页时锚定一次最近收听电台，避免点击列表中的电台时瞬间重排跑出视野外
+    val anchoredLastStation = remember { RadioRepository.lastStation }
     var loading by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
@@ -121,11 +122,11 @@ internal fun RadioDiscoverSection(
     }
 
     // 最近收听置前（即使未收藏也能直接续播）-> 个人收藏 -> 云听默认精选
-    val displayList = remember(lastStation, favorites.toList(), featured) {
+    val displayList = remember(anchoredLastStation, favorites.toList(), featured) {
         val seen = HashSet<String>()
         buildList {
-            if (lastStation != null && seen.add(lastStation.id)) {
-                add(lastStation)
+            if (anchoredLastStation != null && seen.add(anchoredLastStation.id)) {
+                add(anchoredLastStation)
             }
             for (s in favorites) {
                 if (seen.add(s.id)) add(s)
