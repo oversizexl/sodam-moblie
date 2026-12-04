@@ -1,34 +1,57 @@
 package org.sodahub.sodam.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -40,6 +63,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -47,16 +71,22 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -64,6 +94,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -78,18 +109,33 @@ import java.io.File
 import uniffi.sodam_ffi.AlbumSummary
 import uniffi.sodam_ffi.ArtistSummary
 import uniffi.sodam_ffi.PlaylistSummary
+import uniffi.sodam_ffi.Scene
 import uniffi.sodam_ffi.SearchResults
 import uniffi.sodam_ffi.SodaClient
 import uniffi.sodam_ffi.SodaException
 import uniffi.sodam_ffi.Track
 
 /** 官方搜索页的五个范围（综合里的分组展示由界面自己汇总）。 */
-private enum class SearchTab(val label: String) {
+internal enum class SearchTab(val label: String) {
     All("综合"),
     Tracks("歌曲"),
     Playlists("歌单"),
     Artists("歌手"),
     Albums("专辑"),
+}
+
+/** 搜索 Tab 状态提升容器：切出再切回时保留输入关键词、结果与当前详情。 */
+@Stable
+internal class SearchState {
+    var query by mutableStateOf("")
+    var results by mutableStateOf<SearchResults?>(null)
+    var tab by mutableStateOf(SearchTab.All)
+    var busy by mutableStateOf(false)
+    var status by mutableStateOf("")
+    var detail by mutableStateOf<SearchDetail?>(null)
+    var detailTracks by mutableStateOf<List<Track>>(emptyList())
+    var detailLoading by mutableStateOf(false)
+    var detailError by mutableStateOf("")
 }
 
 /** 综合页每个分组最多预览几条，其余引导到对应 Tab。 */
@@ -133,82 +179,96 @@ internal sealed interface SearchDetail {
     }
 }
 
-/** 搜索二级页：胶囊搜索框 + 搜索历史胶囊 + 药丸 Tab + 岛屿结果卡片。 */
+/** 精选灵感速搜词条：在未输入搜索词时给起始页提供快捷直达与内容填充。 */
+private val QUICK_EXPLORE_KEYWORDS = listOf(
+    "华语流行",
+    "粤语经典",
+    "治愈轻音乐",
+    "深夜民谣",
+    "R&B",
+    "欧美热单",
+    "独立摇滚",
+    "日系纯音",
+)
+
+/** 搜索页：折叠大标题 + 联动搜索胶囊 + 滑动分类指示器 + 岛屿分层结果。 */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun SearchScreen(
     client: SodaClient,
     scope: CoroutineScope,
-    onBack: () -> Unit,
+    state: SearchState = remember { SearchState() },
+    bottomInset: Dp = 0.dp,
+    currentTrackId: String? = null,
+    isPlaying: Boolean = false,
+    scenes: List<Scene> = emptyList(),
+    onSelectScene: ((Scene) -> Unit)? = null,
+    onOpenRadio: (() -> Unit)? = null,
+    onBack: (() -> Unit)? = null,
     onPlay: (queue: List<Track>, index: Int) -> Unit,
 ) {
     val context = LocalContext.current
     val historyFile = remember { File(context.filesDir, "search_history.json").absolutePath }
     var searchHistory by remember { mutableStateOf(readSearchHistory(historyFile)) }
-    var query by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf<SearchResults?>(null) }
-    var tab by remember { mutableStateOf(SearchTab.All) }
-    var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("") }
-    var detail by remember { mutableStateOf<SearchDetail?>(null) }
-    var detailTracks by remember { mutableStateOf<List<Track>>(emptyList()) }
-    var detailLoading by remember { mutableStateOf(false) }
-    var detailError by remember { mutableStateOf("") }
     val focusManager = LocalFocusManager.current
+    var searchFocused by remember { mutableStateOf(false) }
 
-    LaunchedEffect(status) {
-        if (status.isNotEmpty()) {
+    val landingScrollState = rememberScrollState()
+    val resultListState = rememberLazyListState()
+
+    LaunchedEffect(state.status) {
+        if (state.status.isNotEmpty()) {
             delay(3_000)
-            status = ""
+            state.status = ""
         }
     }
 
     LaunchedEffect(Unit) {
         TrackDownloader.events.collect { msg ->
-            status = msg
+            state.status = msg
         }
     }
 
     fun search(keywordOverride: String? = null) {
-        val targetQuery = (keywordOverride ?: query).trim()
-        if (targetQuery.isEmpty() || busy) return
-        if (keywordOverride != null) query = targetQuery
+        val targetQuery = (keywordOverride ?: state.query).trim()
+        if (targetQuery.isEmpty() || state.busy) return
+        if (keywordOverride != null) state.query = targetQuery
         val updatedHistory = (listOf(targetQuery) + searchHistory.filter { !it.equals(targetQuery, ignoreCase = true) }).take(12)
         searchHistory = updatedHistory
         scope.launch(Dispatchers.IO) { writeSearchHistory(historyFile, updatedHistory) }
+        focusManager.clearFocus()
 
-        busy = true
-        status = "搜索中…"
+        state.busy = true
+        state.status = ""
         scope.launch {
             try {
                 val found = withContext(Dispatchers.IO) { client.searchAll(targetQuery) }
-                results = found
-                status = if (found.tracks.isEmpty() && found.artists.isEmpty() &&
+                state.results = found
+                resultListState.scrollToItem(0)
+                if (found.tracks.isEmpty() && found.artists.isEmpty() &&
                     found.albums.isEmpty() && found.playlists.isEmpty()
                 ) {
-                    "没有搜索到结果（可能需要登录）"
-                } else {
-                    "找到歌曲 ${found.tracks.size} · 歌手 ${found.artists.size} · 专辑 ${found.albums.size}"
+                    state.status = "没有搜索到相关内容（部分曲库需要登录后检索）"
                 }
             } catch (e: SodaException) {
-                status = e.readable()
+                state.status = e.readable()
             } finally {
-                busy = false
+                state.busy = false
             }
         }
     }
 
-    BackHandler {
-        if (detail != null) detail = null else onBack()
+    BackHandler(enabled = state.detail != null || onBack != null) {
+        if (state.detail != null) state.detail = null else onBack?.invoke()
     }
 
-    LaunchedEffect(detail) {
-        val target = detail ?: return@LaunchedEffect
-        detailTracks = emptyList()
-        detailError = ""
-        detailLoading = true
+    LaunchedEffect(state.detail) {
+        val target = state.detail ?: return@LaunchedEffect
+        state.detailTracks = emptyList()
+        state.detailError = ""
+        state.detailLoading = true
         try {
-            detailTracks = withContext(Dispatchers.IO) {
+            state.detailTracks = withContext(Dispatchers.IO) {
                 when (target) {
                     is SearchDetail.Playlist -> client.playlistTracks(target.item.id)
                     is SearchDetail.Album -> client.albumTracks(target.item.id)
@@ -216,315 +276,1045 @@ internal fun SearchScreen(
                 }
             }
         } catch (e: SodaException) {
-            detailError = e.readable()
+            state.detailError = e.readable()
         } finally {
-            detailLoading = false
+            state.detailLoading = false
         }
     }
 
-    val opened = detail
-    if (opened != null) {
-        SearchDetailPage(
-            detail = opened,
-            tracks = detailTracks,
-            loading = detailLoading,
-            error = detailError,
-            onBack = { detail = null },
-            onPlayAll = { if (detailTracks.isNotEmpty()) onPlay(detailTracks, 0) },
-            onPlay = { index -> onPlay(detailTracks, index) },
-        )
-        return
-    }
+    val effectiveBottomInset = if (bottomInset > 0.dp) bottomInset else 24.dp
 
-    Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-            ScreenHeader("搜索", onBack = onBack)
-
-            // 胶囊搜索框
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
-                    .border(
-                        0.8.dp,
-                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                        RoundedCornerShape(22.dp),
-                    )
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Search,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(Modifier.width(10.dp))
-                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) {
-                        Text(
-                            text = "搜索歌曲、音乐人、专辑或歌单",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                        )
-                    }
-                    BasicTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            color = MaterialTheme.colorScheme.onSurface,
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(
-                            onSearch = {
-                                search()
-                                focusManager.clearFocus()
-                            },
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                if (query.isNotEmpty()) {
-                    IconButton(
-                        onClick = {
-                            query = ""
-                            results = null
-                        },
-                        modifier = Modifier.size(24.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = "清除",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
-            }
-
-            // 药丸分类切换栏
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                SearchTab.entries.forEach { item ->
-                    SelectablePill(
-                        label = item.label,
-                        selected = tab == item,
-                        onClick = { tab = item },
-                    )
-                }
-            }
-
-            if (busy) {
-                Box(
-                    Modifier.fillMaxWidth().padding(vertical = 14.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                }
-            }
-
-            val found = results
-            if (found == null) {
-                Column(Modifier.weight(1f).fillMaxWidth()) {
-                    if (searchHistory.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "最近搜索",
-                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            TextButton(
-                                onClick = {
-                                    searchHistory = emptyList()
-                                    scope.launch(Dispatchers.IO) { writeSearchHistory(historyFile, emptyList()) }
-                                },
-                            ) {
-                                Text("清空", style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            searchHistory.forEach { keyword ->
-                                SelectablePill(
-                                    label = keyword,
-                                    selected = false,
-                                    onClick = {
-                                        focusManager.clearFocus()
-                                        search(keyword)
-                                    },
-                                )
-                            }
-                        }
-                    } else {
-                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(
-                                    imageVector = Icons.Filled.Search,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
-                                    modifier = Modifier.size(48.dp),
-                                )
-                                Text(
-                                    text = "输入关键词后点击键盘搜索",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(top = 12.dp),
-                                )
-                            }
-                        }
-                    }
-                }
+    AnimatedContent(
+        targetState = state.detail,
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .then(if (onBack != null) Modifier.navigationBarsPadding() else Modifier),
+        transitionSpec = {
+            if (targetState != null) {
+                (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { it / 3 } + fadeIn(tween(200)))
+                    .togetherWith(slideOutHorizontally(tween(220)) { -it / 6 } + fadeOut(tween(150)))
             } else {
-                val empty = found.tracks.isEmpty() && found.playlists.isEmpty() &&
-                    found.artists.isEmpty() && found.albums.isEmpty()
-                val topIds = found.topArtists.mapTo(HashSet()) { it.id }
-                val restArtists = found.artists.filter { it.id !in topIds }
+                (slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { -it / 5 } + fadeIn(tween(200)))
+                    .togetherWith(slideOutHorizontally(tween(220)) { it / 3 } + fadeOut(tween(150)))
+            }
+        },
+        label = "search_detail_transition",
+    ) { opened ->
+        if (opened != null) {
+            SearchDetailPage(
+                detail = opened,
+                tracks = state.detailTracks,
+                loading = state.detailLoading,
+                error = state.detailError,
+                onBack = { state.detail = null },
+                onPlayAll = { if (state.detailTracks.isNotEmpty()) onPlay(state.detailTracks, 0) },
+                onPlay = { index -> onPlay(state.detailTracks, index) },
+                currentTrackId = currentTrackId,
+                isPlaying = isPlaying,
+                applySystemBars = false,
+                bottomInset = effectiveBottomInset,
+            )
+            return@AnimatedContent
+        }
 
-                LazyColumn(
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                    contentPadding = PaddingValues(bottom = 24.dp),
+        val hasResults = state.results != null
+        val isScrolled = if (hasResults) {
+            resultListState.firstVisibleItemIndex > 0 || resultListState.firstVisibleItemScrollOffset > 16
+        } else {
+            landingScrollState.value > 16
+        }
+
+        Box(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize()) {
+                // 1. 统一冻结顶部标题与搜索区域：与其他 Tab 保持一致，避免滑动突然抽跳
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
                 ) {
-                    when (tab) {
-                        SearchTab.All -> {
-                            if (empty) item { EmptyHint("没有找到结果") }
-                            if (found.topArtists.isNotEmpty()) {
-                                item { SectionHeader("你可能想搜") { tab = SearchTab.Artists } }
-                                itemsIndexed(
-                                    found.topArtists.take(PREVIEW_COUNT),
-                                    key = { _, item -> "top:${item.id}" },
-                                ) { _, item ->
-                                    ArtistRow(item, !busy) { detail = SearchDetail.Artist(item) }
-                                }
-                            }
-                            if (found.tracks.isNotEmpty()) {
-                                item { SectionHeader("歌曲") { tab = SearchTab.Tracks } }
-                                itemsIndexed(
-                                    found.tracks.take(PREVIEW_COUNT),
-                                    key = { _, track -> "t:${track.id}" },
-                                ) { index, track ->
-                                    TrackRow(track, !busy) { onPlay(found.tracks, index) }
-                                }
-                            }
-                            if (found.playlists.isNotEmpty()) {
-                                item { SectionHeader("歌单") { tab = SearchTab.Playlists } }
-                                itemsIndexed(
-                                    found.playlists.take(PREVIEW_COUNT),
-                                    key = { _, item -> "p:${item.id}" },
-                                ) { _, item ->
-                                    PlaylistRow(item, !busy) { detail = SearchDetail.Playlist(item) }
-                                }
-                            }
-                            if (restArtists.isNotEmpty()) {
-                                item { SectionHeader("歌手") { tab = SearchTab.Artists } }
-                                itemsIndexed(
-                                    restArtists.take(PREVIEW_COUNT),
-                                    key = { _, item -> "a:${item.id}" },
-                                ) { _, item ->
-                                    ArtistRow(item, !busy) { detail = SearchDetail.Artist(item) }
-                                }
-                            }
-                            if (found.albums.isNotEmpty()) {
-                                item { SectionHeader("专辑") { tab = SearchTab.Albums } }
-                                itemsIndexed(
-                                    found.albums.take(PREVIEW_COUNT),
-                                    key = { _, item -> "b:${item.id}" },
-                                ) { _, item ->
-                                    AlbumRow(item, !busy) { detail = SearchDetail.Album(item) }
-                                }
-                            }
-                        }
+                    ScreenHeader("搜索", onBack = onBack)
 
-                        SearchTab.Tracks -> {
-                            if (found.tracks.isEmpty()) item { EmptyHint("没有找到相关歌曲") }
-                            itemsIndexed(
-                                found.tracks,
-                                key = { _, track -> "t:${track.id}" },
-                            ) { index, track ->
-                                TrackRow(track, !busy) { onPlay(found.tracks, index) }
-                            }
-                        }
+                    SearchInputPill(
+                        query = state.query,
+                        focused = searchFocused,
+                        busy = state.busy,
+                        onFocusChanged = { searchFocused = it },
+                        onQueryChange = { next ->
+                            state.query = next
+                            if (next.isEmpty()) state.results = null
+                        },
+                        onClear = {
+                            state.query = ""
+                            state.results = null
+                        },
+                        onSubmit = { search() },
+                    )
 
-                        SearchTab.Playlists -> {
-                            if (found.playlists.isEmpty()) item { EmptyHint("没有找到相关歌单") }
-                            itemsIndexed(
-                                found.playlists,
-                                key = { _, item -> "p:${item.id}" },
-                            ) { _, item ->
-                                PlaylistRow(item, !busy) { detail = SearchDetail.Playlist(item) }
-                            }
+                    // 2. 仅在存在搜索结果时才展示滑动分类指示器（起始页绝不空摆）
+                    AnimatedVisibility(
+                        visible = state.results != null,
+                        enter = expandVertically(tween(220)) + fadeIn(tween(200)),
+                        exit = shrinkVertically(tween(180)) + fadeOut(tween(140)),
+                    ) {
+                        val found = state.results
+                        if (found != null) {
+                            SearchCategoryTabBar(
+                                selectedTab = state.tab,
+                                results = found,
+                                onSelectTab = { state.tab = it },
+                                modifier = Modifier.padding(top = 10.dp, bottom = 4.dp),
+                            )
                         }
+                    }
 
-                        SearchTab.Artists -> {
-                            if (found.artists.isEmpty()) item { EmptyHint("没有找到相关音乐人") }
-                            itemsIndexed(
-                                found.artists,
-                                key = { _, item -> "a:${item.id}" },
-                            ) { _, item ->
-                                ArtistRow(item, !busy) { detail = SearchDetail.Artist(item) }
-                            }
-                        }
+                    Spacer(Modifier.height(if (state.results != null) 4.dp else 8.dp))
+                }
 
-                        SearchTab.Albums -> {
-                            if (found.albums.isEmpty()) item { EmptyHint("没有找到相关专辑") }
-                            itemsIndexed(
-                                found.albums,
-                                key = { _, item -> "b:${item.id}" },
-                            ) { _, item ->
-                                AlbumRow(item, !busy) { detail = SearchDetail.Album(item) }
-                            }
-                        }
+                if (isScrolled) {
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f),
+                    )
+                }
+
+                // 3. 主体内容区：加载骨架 / 丰富起始页 / 分层结果岛屿
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    when {
+                        state.busy && state.results == null -> SearchLoadingSkeleton(
+                            bottomInset = effectiveBottomInset,
+                        )
+                        state.results == null -> SearchLandingContent(
+                            query = state.query,
+                            searchHistory = searchHistory,
+                            scenes = scenes,
+                            scrollState = landingScrollState,
+                            bottomInset = effectiveBottomInset,
+                            onQuerySearch = { keyword -> search(keyword) },
+                            onClearHistory = {
+                                searchHistory = emptyList()
+                                scope.launch(Dispatchers.IO) { writeSearchHistory(historyFile, emptyList()) }
+                            },
+                            onRemoveHistory = { keyword ->
+                                val next = searchHistory.filterNot { it == keyword }
+                                searchHistory = next
+                                scope.launch(Dispatchers.IO) { writeSearchHistory(historyFile, next) }
+                            },
+                            onSelectScene = onSelectScene,
+                            onOpenRadio = onOpenRadio,
+                        )
+                        else -> SearchResultsContent(
+                            found = state.results!!,
+                            tab = state.tab,
+                            busy = state.busy,
+                            listState = resultListState,
+                            bottomInset = effectiveBottomInset,
+                            currentTrackId = currentTrackId,
+                            isPlaying = isPlaying,
+                            onSelectTab = { state.tab = it },
+                            onOpenDetail = { state.detail = it },
+                            onPlay = onPlay,
+                        )
                     }
                 }
             }
-        }
 
-        FloatingStatusPill(
-            message = status,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 16.dp),
-        )
+            FloatingStatusPill(
+                message = state.status,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = if (bottomInset > 0.dp) bottomInset + 8.dp else 16.dp),
+            )
+        }
     }
 }
 
+/** 胶囊搜索输入框：支持清除按钮 + 直达“搜索”按钮 + 内嵌请求态指示。 */
 @Composable
-private fun SectionHeader(title: String, onViewAll: () -> Unit) {
+private fun SearchInputPill(
+    query: String,
+    focused: Boolean,
+    busy: Boolean,
+    onFocusChanged: (Boolean) -> Unit,
+    onQueryChange: (String) -> Unit,
+    onClear: () -> Unit,
+    onSubmit: () -> Unit,
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val borderColor = if (focused) {
+        primary.copy(alpha = 0.65f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+    }
     Row(
-        Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 4.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (focused) 0.72f else 0.56f))
+            .border(
+                width = if (focused) 1.2.dp else 0.8.dp,
+                color = borderColor,
+                shape = RoundedCornerShape(22.dp),
+            )
+            .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            title,
-            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.weight(1f),
+        Icon(
+            imageVector = Icons.Filled.Search,
+            contentDescription = null,
+            tint = if (focused) primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(19.dp),
         )
-        TextButton(onClick = onViewAll) { Text("查看全部") }
+        Spacer(Modifier.width(10.dp))
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .padding(vertical = 6.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            if (query.isEmpty()) {
+                Text(
+                    text = "搜索歌曲、歌手、专辑或歌单",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            BasicTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyMedium.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                ),
+                cursorBrush = SolidColor(primary),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onFocusChanged { onFocusChanged(it.isFocused) },
+            )
+        }
+        if (query.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onClear),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "清除",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Spacer(Modifier.width(4.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(primary)
+                    .bounceClick(enabled = !busy, scaleDown = 0.94f, onClick = onSubmit)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(14.dp),
+                    )
+                } else {
+                    Text(
+                        text = "搜索",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                }
+            }
+        } else {
+            Spacer(Modifier.width(8.dp))
+        }
+    }
+}
+
+/** 分段滑动分类栏：对齐 Miuix TabRow 的平滑胶囊滑动指示器与计数角标。 */
+@Composable
+private fun SearchCategoryTabBar(
+    selectedTab: SearchTab,
+    results: SearchResults,
+    onSelectTab: (SearchTab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tabs = SearchTab.entries
+    val selectedIdx = tabs.indexOf(selectedTab).coerceAtLeast(0)
+    val primary = MaterialTheme.colorScheme.primary
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (isDark) 0.36f else 0.48f),
+            )
+            .border(
+                0.8.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = if (isDark) 0.42f else 0.32f),
+                RoundedCornerShape(18.dp),
+            )
+            .padding(3.dp),
+    ) {
+        val slotWidth = maxWidth / tabs.size
+        val indicatorOffset by animateDpAsState(
+            targetValue = slotWidth * selectedIdx,
+            animationSpec = spring(
+                dampingRatio = 0.72f,
+                stiffness = Spring.StiffnessMediumLow,
+            ),
+            label = "search_tab_indicator",
+        )
+
+        val indicatorColor = if (isDark) {
+            primary.copy(alpha = 0.24f)
+        } else {
+            MaterialTheme.colorScheme.surface
+        }
+        val indicatorBorder = if (isDark) {
+            primary.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)
+        }
+
+        Box(
+            modifier = Modifier
+                .offset(x = indicatorOffset)
+                .width(slotWidth)
+                .height(34.dp)
+                .then(
+                    if (isDark) {
+                        Modifier
+                    } else {
+                        Modifier.shadow(2.dp, RoundedCornerShape(15.dp), spotColor = primary.copy(alpha = 0.25f))
+                    },
+                )
+                .clip(RoundedCornerShape(15.dp))
+                .background(indicatorColor)
+                .border(0.9.dp, indicatorBorder, RoundedCornerShape(15.dp)),
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            tabs.forEach { tab ->
+                val selected = tab == selectedTab
+                val count = when (tab) {
+                    SearchTab.All -> null
+                    SearchTab.Tracks -> results.tracks.size
+                    SearchTab.Playlists -> results.playlists.size
+                    SearchTab.Artists -> results.artists.size
+                    SearchTab.Albums -> results.albums.size
+                }
+                val label = if (count != null && count > 0) "${tab.label} $count" else tab.label
+                val activeTextColor = if (isDark) lerp(primary, Color.White, 0.28f) else primary
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(15.dp))
+                        .clickable { onSelectTab(tab) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            fontSize = 11.5.sp,
+                        ),
+                        color = if (selected) activeTextColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 搜索起始发现页：输入即联想 + 最近搜索 + 探索曲风词条 + 官方场景直达/电台入口。 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SearchLandingContent(
+    query: String,
+    searchHistory: List<String>,
+    scenes: List<Scene>,
+    scrollState: androidx.compose.foundation.ScrollState,
+    bottomInset: Dp,
+    onQuerySearch: (String) -> Unit,
+    onClearHistory: () -> Unit,
+    onRemoveHistory: (String) -> Unit,
+    onSelectScene: ((Scene) -> Unit)?,
+    onOpenRadio: (() -> Unit)?,
+) {
+    val trimmedQuery = query.trim()
+    val matchedHistory = remember(trimmedQuery, searchHistory) {
+        if (trimmedQuery.isEmpty()) emptyList()
+        else searchHistory.filter { it.contains(trimmedQuery, ignoreCase = true) }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(scrollState)
+            .padding(horizontal = 16.dp)
+            .padding(bottom = bottomInset + 12.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        // 1. 输入联想区：用户输入时即时提供“直达搜索 + 本地历史联想”
+        if (trimmedQuery.isNotEmpty()) {
+            IslandCard(contentPadding = PaddingValues(6.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onQuerySearch(trimmedQuery) }
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = "搜索 “$trimmedQuery”",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Icon(
+                        painter = painterResource(R.drawable.ic_chevron_right),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                matchedHistory.forEach { hit ->
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onQuerySearch(hit) }
+                            .padding(horizontal = 12.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                            modifier = Modifier.size(17.dp),
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Text(
+                            text = hit,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. 最近搜索记录岛屿卡片
+        if (searchHistory.isNotEmpty()) {
+            Column {
+                SectionLabel(
+                    title = "最近搜索",
+                    subtitle = "清空",
+                    onSubtitleClick = onClearHistory,
+                )
+                IslandCard(contentPadding = PaddingValues(14.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        searchHistory.forEach { keyword ->
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.72f))
+                                    .border(
+                                        0.8.dp,
+                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                        RoundedCornerShape(16.dp),
+                                    )
+                                    .bounceClick(scaleDown = 0.95f) { onQuerySearch(keyword) }
+                                    .padding(start = 12.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = keyword,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "移除",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .clickable { onRemoveHistory(keyword) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 探索词条与灵感速搜
+        Column {
+            SectionLabel(title = "曲风与心情速搜")
+            IslandCard(contentPadding = PaddingValues(14.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    QUICK_EXPLORE_KEYWORDS.forEach { keyword ->
+                        SelectablePill(
+                            label = keyword,
+                            selected = false,
+                            onClick = { onQuerySearch(keyword) },
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. 快捷场景电台直达（若已拉取场景则双列呈现，另保留全国 FM 免登录直达）
+        val quickScenes = scenes.take(4)
+        if (quickScenes.isNotEmpty() || onOpenRadio != null) {
+            Column {
+                SectionLabel(title = "随心频道直达")
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    quickScenes.chunked(2).forEach { pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            pair.forEach { scene ->
+                                IslandCard(
+                                    modifier = Modifier.weight(1f),
+                                    cornerRadius = 18.dp,
+                                    contentPadding = PaddingValues(10.dp),
+                                    onClick = {
+                                        if (onSelectScene != null) onSelectScene(scene)
+                                        else onQuerySearch(scene.text)
+                                    },
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        AsyncImage(
+                                            model = scene.cover,
+                                            contentDescription = null,
+                                            modifier = Modifier
+                                                .size(40.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(MaterialTheme.colorScheme.surfaceVariant),
+                                            contentScale = ContentScale.Crop,
+                                        )
+                                        Spacer(Modifier.width(10.dp))
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                text = scene.text,
+                                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = "点击立即播放",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (pair.size == 1) Spacer(Modifier.weight(1f))
+                        }
+                    }
+
+                    if (onOpenRadio != null) {
+                        IslandCard(
+                            cornerRadius = 18.dp,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                            onClick = onOpenRadio,
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(38.dp)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_radio),
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = "全国 FM 广播电台",
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = "央广、省台及地方调频免登录直听",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_chevron_right),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 加载中骨架占位屏：呼吸脉冲替代生硬跳动转圈。 */
+@Composable
+private fun SearchLoadingSkeleton(bottomInset: Dp) {
+    val pulse by rememberInfiniteTransition(label = "search_skeleton").animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.75f,
+        animationSpec = infiniteRepeatable(tween(750), RepeatMode.Reverse),
+        label = "skeleton_alpha",
+    )
+    val blockColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = pulse)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp)
+            .padding(top = 6.dp, bottom = bottomInset),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        IslandCard(contentPadding = PaddingValues(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(62.dp).clip(CircleShape).background(blockColor))
+                Spacer(Modifier.width(14.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.width(120.dp).height(16.dp).clip(RoundedCornerShape(8.dp)).background(blockColor))
+                    Box(Modifier.width(180.dp).height(12.dp).clip(RoundedCornerShape(6.dp)).background(blockColor))
+                }
+            }
+        }
+        IslandCard(contentPadding = PaddingValues(12.dp)) {
+            repeat(4) { idx ->
+                if (idx > 0) Spacer(Modifier.height(14.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(46.dp).clip(RoundedCornerShape(10.dp)).background(blockColor))
+                    Spacer(Modifier.width(12.dp))
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Box(Modifier.fillMaxWidth(0.58f).height(14.dp).clip(RoundedCornerShape(7.dp)).background(blockColor))
+                        Box(Modifier.fillMaxWidth(0.36f).height(11.dp).clip(RoundedCornerShape(6.dp)).background(blockColor))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 搜索结果主体：最佳匹配焦点大卡 + IslandCard 岛屿分组呈现。 */
+@Composable
+private fun SearchResultsContent(
+    found: SearchResults,
+    tab: SearchTab,
+    busy: Boolean,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    bottomInset: Dp,
+    currentTrackId: String?,
+    isPlaying: Boolean,
+    onSelectTab: (SearchTab) -> Unit,
+    onOpenDetail: (SearchDetail) -> Unit,
+    onPlay: (queue: List<Track>, index: Int) -> Unit,
+) {
+    val empty = found.tracks.isEmpty() && found.playlists.isEmpty() &&
+        found.artists.isEmpty() && found.albums.isEmpty()
+    val topIds = remember(found) { found.topArtists.mapTo(HashSet()) { it.id } }
+    val restArtists = remember(found) { found.artists.filter { it.id !in topIds } }
+    val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize().alpha(if (busy) 0.65f else 1f),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = bottomInset + 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        when (tab) {
+            SearchTab.All -> {
+                if (empty) {
+                    item { EmptyHint("没有找到符合关键词的结果") }
+                }
+
+                // 最佳匹配突出焦点大卡（第一位关联歌手）
+                if (found.topArtists.isNotEmpty()) {
+                    val primaryArtist = found.topArtists.first()
+                    item(key = "spotlight:${primaryArtist.id}") {
+                        Column {
+                            SectionLabel(
+                                title = "最佳匹配",
+                                subtitle = if (found.artists.size > 1) "全部歌手 >" else null,
+                                onSubtitleClick = if (found.artists.size > 1) {
+                                    { onSelectTab(SearchTab.Artists) }
+                                } else {
+                                    null
+                                },
+                            )
+                            TopArtistSpotlightCard(
+                                artist = primaryArtist,
+                                enabled = !busy,
+                                onClick = { onOpenDetail(SearchDetail.Artist(primaryArtist)) },
+                            )
+                        }
+                    }
+                    val extraTop = found.topArtists.drop(1).take(PREVIEW_COUNT - 1)
+                    if (extraTop.isNotEmpty()) {
+                        item(key = "extra_top_artists") {
+                            IslandCard(contentPadding = PaddingValues(6.dp)) {
+                                extraTop.forEachIndexed { idx, artist ->
+                                    if (idx > 0) HorizontalDivider(modifier = Modifier.padding(horizontal = 10.dp), color = dividerColor)
+                                    ArtistRow(artist, !busy) { onOpenDetail(SearchDetail.Artist(artist)) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (found.tracks.isNotEmpty()) {
+                    item(key = "group_tracks") {
+                        Column {
+                            SectionLabel(
+                                title = "歌曲",
+                                subtitle = "全部 ${found.tracks.size} 首 >",
+                                onSubtitleClick = { onSelectTab(SearchTab.Tracks) },
+                            )
+                            IslandCard(contentPadding = PaddingValues(6.dp)) {
+                                val preview = found.tracks.take(PREVIEW_COUNT)
+                                preview.forEachIndexed { idx, track ->
+                                    if (idx > 0) HorizontalDivider(modifier = Modifier.padding(horizontal = 10.dp), color = dividerColor)
+                                    TrackRow(
+                                        track = track,
+                                        enabled = !busy,
+                                        isCurrent = track.id == currentTrackId,
+                                        isPlaying = isPlaying,
+                                        onClick = { onPlay(found.tracks, idx) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (found.playlists.isNotEmpty()) {
+                    item(key = "group_playlists") {
+                        Column {
+                            SectionLabel(
+                                title = "歌单",
+                                subtitle = "全部 ${found.playlists.size} 个 >",
+                                onSubtitleClick = { onSelectTab(SearchTab.Playlists) },
+                            )
+                            IslandCard(contentPadding = PaddingValues(6.dp)) {
+                                val preview = found.playlists.take(PREVIEW_COUNT)
+                                preview.forEachIndexed { idx, playlist ->
+                                    if (idx > 0) HorizontalDivider(modifier = Modifier.padding(horizontal = 10.dp), color = dividerColor)
+                                    PlaylistRow(playlist, !busy) { onOpenDetail(SearchDetail.Playlist(playlist)) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (restArtists.isNotEmpty()) {
+                    item(key = "group_artists") {
+                        Column {
+                            SectionLabel(
+                                title = "歌手",
+                                subtitle = "全部 ${found.artists.size} 位 >",
+                                onSubtitleClick = { onSelectTab(SearchTab.Artists) },
+                            )
+                            IslandCard(contentPadding = PaddingValues(6.dp)) {
+                                val preview = restArtists.take(PREVIEW_COUNT)
+                                preview.forEachIndexed { idx, artist ->
+                                    if (idx > 0) HorizontalDivider(modifier = Modifier.padding(horizontal = 10.dp), color = dividerColor)
+                                    ArtistRow(artist, !busy) { onOpenDetail(SearchDetail.Artist(artist)) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (found.albums.isNotEmpty()) {
+                    item(key = "group_albums") {
+                        Column {
+                            SectionLabel(
+                                title = "专辑",
+                                subtitle = "全部 ${found.albums.size} 张 >",
+                                onSubtitleClick = { onSelectTab(SearchTab.Albums) },
+                            )
+                            IslandCard(contentPadding = PaddingValues(6.dp)) {
+                                val preview = found.albums.take(PREVIEW_COUNT)
+                                preview.forEachIndexed { idx, album ->
+                                    if (idx > 0) HorizontalDivider(modifier = Modifier.padding(horizontal = 10.dp), color = dividerColor)
+                                    AlbumRow(album, !busy) { onOpenDetail(SearchDetail.Album(album)) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            SearchTab.Tracks -> {
+                if (found.tracks.isEmpty()) {
+                    item { EmptyHint("没有找到相关歌曲") }
+                } else {
+                    itemsIndexed(
+                        found.tracks,
+                        key = { _, track -> "t:${track.id}" },
+                    ) { index, track ->
+                        IslandCard(
+                            cornerRadius = 16.dp,
+                            contentPadding = PaddingValues(2.dp),
+                        ) {
+                            TrackRow(
+                                track = track,
+                                enabled = !busy,
+                                index = index,
+                                isCurrent = track.id == currentTrackId,
+                                isPlaying = isPlaying,
+                                onClick = { onPlay(found.tracks, index) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            SearchTab.Playlists -> {
+                if (found.playlists.isEmpty()) {
+                    item { EmptyHint("没有找到相关歌单") }
+                } else {
+                    itemsIndexed(
+                        found.playlists,
+                        key = { _, item -> "p:${item.id}" },
+                    ) { _, item ->
+                        IslandCard(
+                            cornerRadius = 16.dp,
+                            contentPadding = PaddingValues(2.dp),
+                        ) {
+                            PlaylistRow(item, !busy) { onOpenDetail(SearchDetail.Playlist(item)) }
+                        }
+                    }
+                }
+            }
+
+            SearchTab.Artists -> {
+                if (found.artists.isEmpty()) {
+                    item { EmptyHint("没有找到相关音乐人") }
+                } else {
+                    itemsIndexed(
+                        found.artists,
+                        key = { _, item -> "a:${item.id}" },
+                    ) { _, item ->
+                        IslandCard(
+                            cornerRadius = 16.dp,
+                            contentPadding = PaddingValues(2.dp),
+                        ) {
+                            ArtistRow(item, !busy) { onOpenDetail(SearchDetail.Artist(item)) }
+                        }
+                    }
+                }
+            }
+
+            SearchTab.Albums -> {
+                if (found.albums.isEmpty()) {
+                    item { EmptyHint("没有找到相关专辑") }
+                } else {
+                    itemsIndexed(
+                        found.albums,
+                        key = { _, item -> "b:${item.id}" },
+                    ) { _, item ->
+                        IslandCard(
+                            cornerRadius = 16.dp,
+                            contentPadding = PaddingValues(2.dp),
+                        ) {
+                            AlbumRow(item, !busy) { onOpenDetail(SearchDetail.Album(item)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 最佳匹配歌手焦点大卡：突出主头像、粉丝与作品胶囊以及导引指示。 */
+@Composable
+private fun TopArtistSpotlightCard(
+    artist: ArtistSummary,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val badgeColors = rememberAdaptiveBadgeColors(primary)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(
+                        primary.copy(alpha = 0.14f),
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    ),
+                ),
+            )
+            .border(
+                0.8.dp,
+                primary.copy(alpha = 0.28f),
+                RoundedCornerShape(22.dp),
+            )
+            .bounceClick(enabled = enabled, scaleDown = 0.98f, onClick = onClick)
+            .padding(14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AsyncImage(
+                model = artist.avatar,
+                contentDescription = null,
+                modifier = Modifier
+                    .size(62.dp)
+                    .shadow(6.dp, CircleShape, spotColor = primary.copy(alpha = 0.35f))
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                contentScale = ContentScale.Crop,
+            )
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 14.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = artist.name,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(badgeColors.container)
+                            .border(0.7.dp, badgeColors.border, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                    ) {
+                        Text(
+                            text = "歌手",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                            color = badgeColors.content,
+                        )
+                    }
+                }
+                Text(
+                    text = "${formatCount(artist.followerCount)}人关注 · ${artist.trackCount} 首歌曲",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+            Icon(
+                painter = painterResource(R.drawable.ic_chevron_right),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.size(20.dp),
+            )
+        }
     }
 }
 
 @Composable
 internal fun EmptyHint(text: String) {
-    Box(
-        Modifier.fillMaxWidth().padding(vertical = 32.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    IslandCard(contentPadding = PaddingValues(horizontal = 20.dp, vertical = 28.dp)) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Search,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                modifier = Modifier.size(34.dp),
+            )
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
@@ -538,10 +1328,14 @@ internal fun TrackRow(
     onClick: () -> Unit,
 ) {
     val rowBg = if (isCurrent) {
-        MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
     } else {
-        androidx.compose.ui.graphics.Color.Transparent
+        Color.Transparent
     }
+    val vipColors = rememberAdaptiveBadgeColors(Color(0xFFFFB300))
+    val cachedColors = rememberAdaptiveBadgeColors(MaterialTheme.colorScheme.primary)
+    val isCached = CachedAudio.isCached(track.id)
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -592,18 +1386,27 @@ internal fun TrackRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = buildString {
-                    append(track.artist)
-                    if (track.vip) append(" · VIP")
-                    if (CachedAudio.isCached(track.id)) append(" · 已缓存")
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 2.dp),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(top = 3.dp),
+            ) {
+                Text(
+                    text = track.artist,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (track.vip) {
+                    Spacer(Modifier.width(5.dp))
+                    MiniInlineBadge(text = "VIP", colors = vipColors)
+                }
+                if (isCached) {
+                    Spacer(Modifier.width(5.dp))
+                    MiniInlineBadge(text = "缓存", colors = cachedColors)
+                }
+            }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -642,7 +1445,7 @@ internal fun TrackRow(
                             Icon(
                                 imageVector = if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
                                 contentDescription = null,
-                                tint = if (liked) androidx.compose.ui.graphics.Color(0xFFE53935) else MaterialTheme.colorScheme.onSurface,
+                                tint = if (liked) Color(0xFFE53935) else MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.size(18.dp),
                             )
                         },
@@ -693,6 +1496,28 @@ internal fun TrackRow(
 }
 
 @Composable
+private fun MiniInlineBadge(text: String, colors: BadgeColors) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(5.dp))
+            .background(colors.container)
+            .border(0.6.dp, colors.border, RoundedCornerShape(5.dp))
+            .padding(horizontal = 4.dp, vertical = 0.5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = colors.content,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
 internal fun PlaylistRow(item: PlaylistSummary, enabled: Boolean, onClick: () -> Unit) {
     Row(
         modifier = Modifier
@@ -723,19 +1548,28 @@ internal fun PlaylistRow(item: PlaylistSummary, enabled: Boolean, onClick: () ->
             Text(
                 text = item.name,
                 style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                maxLines = 2,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (item.creator.isNotBlank()) {
-                Text(
-                    text = item.creator,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    modifier = Modifier.padding(top = 2.dp),
-                )
+            val subtitle = buildString {
+                if (item.creator.isNotBlank()) append(item.creator).append(" · ")
+                append("${item.trackCount} 首")
             }
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp),
+            )
         }
+        Icon(
+            painter = painterResource(R.drawable.ic_chevron_right),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 
@@ -777,6 +1611,12 @@ private fun ArtistRow(item: ArtistSummary, enabled: Boolean, onClick: () -> Unit
                 modifier = Modifier.padding(top = 2.dp),
             )
         }
+        Icon(
+            painter = painterResource(R.drawable.ic_chevron_right),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 
@@ -821,6 +1661,12 @@ private fun AlbumRow(item: AlbumSummary, enabled: Boolean, onClick: () -> Unit) 
                 modifier = Modifier.padding(top = 2.dp),
             )
         }
+        Icon(
+            painter = painterResource(R.drawable.ic_chevron_right),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 
