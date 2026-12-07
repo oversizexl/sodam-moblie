@@ -942,15 +942,36 @@ class PlaybackService : MediaSessionService() {
 
     private fun beginTrackPlaybackReport(track: Track, isBilibili: Boolean) {
         flushTrackPlaybackReport(finished = false)
-        if (isBilibili || track.id.isBlank()) return
+        if (track.id.isBlank()) return
+        val client = PlaybackHub.client ?: return
+        if (isBilibili) {
+            submitReportTask {
+                runCatching { client.recordRecentlyPlayed(track.id) }
+                    .onSuccess {
+                        PlaybackHub.noteRecentPlay(track)
+                        DebugLogger.i("Playback", "已同步云端最近播放(B站兜底): 《${track.name}》")
+                    }
+                    .onFailure { err ->
+                        DebugLogger.w("Playback", "同步云端最近播放失败: 《${track.name}》", err)
+                    }
+            }
+            return
+        }
         activeReportTrackId = track.id
         activeReportDurationSec = track.duration.toDouble().coerceAtLeast(0.0)
         activePlayStartedAtElapsedMs = SystemClock.elapsedRealtime()
         activeAccumulatedPlayMs = 0L
         activeProgressReported = false
-        val client = PlaybackHub.client ?: return
         submitReportTask {
-            client.reportPlayStart(track.id)
+            runCatching { client.reportPlayStart(track.id) }
+                .onSuccess {
+                    PlaybackHub.noteRecentPlay(track)
+                    DebugLogger.i("Playback", "已上报开播并同步最近播放: 《${track.name}》")
+                }
+                .onFailure { err ->
+                    PlaybackHub.noteRecentPlay(track)
+                    DebugLogger.w("Playback", "开播上报/最近播放同步失败: 《${track.name}》", err)
+                }
         }
     }
 

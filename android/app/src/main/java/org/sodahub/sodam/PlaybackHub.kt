@@ -102,6 +102,21 @@ object PlaybackHub {
         qualitiesState.update { it + (trackId to quality) }
     }
 
+    data class RecentPlayNotice(
+        val revision: Long = 0L,
+        val track: Track? = null,
+    )
+
+    private val recentPlayState = MutableStateFlow(RecentPlayNotice())
+    val recentPlayFlow: StateFlow<RecentPlayNotice> = recentPlayState
+
+    fun noteRecentPlay(track: Track) {
+        if (track.id.isBlank()) return
+        recentPlayState.update { prev ->
+            RecentPlayNotice(revision = prev.revision + 1L, track = track)
+        }
+    }
+
     @Volatile
     var isVipAccount: Boolean = false
 

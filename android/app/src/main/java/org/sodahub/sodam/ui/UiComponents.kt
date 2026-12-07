@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
@@ -260,6 +261,49 @@ internal fun SelectablePill(
             color = contentColor,
             maxLines = 1,
         )
+    }
+}
+
+/**
+ * 歌单 / 专辑默认封面组件：
+ * 无封面 URL 或图片尚未加载/加载失败时，展示柔和主色渐变与音符默认 logo，避免出现空白灰块。
+ */
+@Composable
+internal fun PlaylistCoverArt(
+    coverUrl: String,
+    contentDescription: String? = null,
+    modifier: Modifier = Modifier,
+    shape: Shape = RoundedCornerShape(12.dp),
+    iconSize: Dp = 22.dp,
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(
+                        primary.copy(alpha = 0.18f),
+                        MaterialTheme.colorScheme.surfaceVariant,
+                    ),
+                ),
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_music_note),
+            contentDescription = null,
+            tint = primary.copy(alpha = 0.78f),
+            modifier = Modifier.size(iconSize),
+        )
+        if (coverUrl.isNotBlank()) {
+            AsyncImage(
+                model = coverUrl,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.matchParentSize(),
+            )
+        }
     }
 }
 

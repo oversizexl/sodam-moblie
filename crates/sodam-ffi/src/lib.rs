@@ -556,20 +556,24 @@ struct PcWebEntity {
     playlist: Option<libresoda::soda::types::UserPlaylistItem>,
 }
 
-/// 推荐流里的 `track` JSON → `Song`（字段对齐桌面端 `recommended_tracks`）。
+/// 推荐流 / 最近播放里的 `track` JSON → `Song`（兼容字符串/数字 ID 与多种封面/时长结构）。
 fn song_from_track_json(track: &serde_json::Value) -> Option<Song> {
-    let id = track
-        .get("id")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let id = json_id_string(
+        track
+            .get("id")
+            .or_else(|| track.get("track_id"))
+            .or_else(|| track.get("media_id")),
+    );
     if id.is_empty() {
         return None;
     }
     let name = track
         .get("name")
+        .or_else(|| track.get("title"))
+        .or_else(|| track.get("track_name"))
         .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .unwrap_or("未知曲目")
         .to_string();
     let artist = track
@@ -578,42 +582,47 @@ fn song_from_track_json(track: &serde_json::Value) -> Option<Song> {
         .map(|artists| {
             artists
                 .iter()
-                .filter_map(|artist| artist.get("name").and_then(|value| value.as_str()))
+                .filter_map(|artist| {
+                    artist
+                        .as_str()
+                        .or_else(|| artist.get("name").and_then(|value| value.as_str()))
+                })
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
                 .collect::<Vec<_>>()
                 .join(" / ")
+        })
+        .filter(|joined| !joined.is_empty())
+        .or_else(|| {
+            track
+                .get("artist")
+                .and_then(|value| value.as_str())
+                .map(|s| s.trim().to_string())
         })
         .unwrap_or_default();
     let album = track
         .pointer("/album/name")
+        .or_else(|| track.get("album_name"))
         .and_then(|value| value.as_str())
         .unwrap_or_default()
         .to_string();
-    let album_id = track
-        .pointer("/album/id")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let duration = (track
+    let album_id = json_id_string(track.pointer("/album/id").or_else(|| track.get("album_id")));
+    let duration = if let Some(ms) = track
         .get("duration")
+        .or_else(|| track.get("duration_ms"))
         .and_then(|value| value.as_f64())
-        .unwrap_or_default()
-        / 1000.0)
-        .round() as i64;
+    {
+        (ms / 1000.0).round() as i64
+    } else if let Some(sec) = track.get("duration_sec").and_then(|value| value.as_f64()) {
+        sec.round() as i64
+    } else {
+        0
+    };
     let vip = track
         .pointer("/label_info/only_vip_playable")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let cover = track
-        .pointer("/album/url_cover")
-        .and_then(|image| {
-            let _ = image.get("urls")?.as_array()?.first()?.as_str()?;
-            let uri = image.get("uri")?.as_str()?;
-            let template = image.get("template_prefix")?.as_str()?;
-            Some(format!(
-                "https://p3-luna.douyinpic.com/img/{uri}~{template}-resize:512:512.png"
-            ))
-        })
-        .unwrap_or_default();
+    let cover = extract_track_cover_from_json(track);
     let mut extra = BTreeMap::new();
     extra.insert("track_id".to_string(), id.clone());
     Some(Song {
@@ -629,6 +638,49 @@ fn song_from_track_json(track: &serde_json::Value) -> Option<Song> {
         is_vip: vip,
         ..Default::default()
     })
+}
+
+fn json_id_string(value: Option<&serde_json::Value>) -> String {
+    match value {
+        Some(serde_json::Value::String(text)) => text.trim().to_string(),
+        Some(serde_json::Value::Number(num)) => num.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn extract_track_cover_from_json(track: &serde_json::Value) -> String {
+    for candidate in [
+        track.pointer("/album/url_cover"),
+        track.get("url_cover"),
+        track.pointer("/album/cover"),
+        track.get("cover"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(url) = candidate.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return url.to_string();
+        }
+        if let Ok(image) =
+            serde_json::from_value::<libresoda::soda::types::Image>(candidate.clone())
+        {
+            let built = build_image_url(&image, "~c5_300x300.jpg");
+            if !built.is_empty() {
+                return built;
+            }
+        }
+        if let Some(built) = (|| {
+            let _ = candidate.get("urls")?.as_array()?.first()?.as_str()?;
+            let uri = candidate.get("uri")?.as_str()?;
+            let template = candidate.get("template_prefix")?.as_str()?;
+            Some(format!(
+                "https://p3-luna.douyinpic.com/img/{uri}~{template}-resize:512:512.png"
+            ))
+        })() {
+            return built;
+        }
+    }
+    String::new()
 }
 
 #[derive(uniffi::Object)]
@@ -1160,6 +1212,14 @@ impl SodaClient {
         Ok(self.remember(songs))
     }
 
+    /// 诊断最近播放接口返回结构（脱敏，只返回字段名、状态码、列表长度与解析结果数量）。
+    pub fn recently_played_probe(&self, count: i64) -> Result<String, SodaError> {
+        let value = self.soda.recently_played_media("", count, "track", "")?;
+        check_api_status_code(&value)?;
+        let songs = parse_recently_played_songs(&value);
+        Ok(describe_recently_played_shape(&value, &songs))
+    }
+
     /// 从云端最近播放中移除指定曲目。
     pub fn delete_recently_played(&self, track_id: String) -> Result<(), SodaError> {
         let media = self.media_ref_for_track_id(&track_id);
@@ -1174,7 +1234,17 @@ impl SodaClient {
         Ok(parse_music_wall_stats(&value))
     }
 
-    /// 上报开播并同步记录至云端最近播放（未登录时静默跳过，埋点异常不打断播放）。
+    /// 仅向云端最近播放追加记录（带瞬时重试与写回包校验）。
+    pub fn record_recently_played(&self, track_id: String) -> Result<(), SodaError> {
+        if !self.has_cookie() || track_id.trim().is_empty() {
+            return Ok(());
+        }
+        let media = self.media_ref_for_track_id(&track_id);
+        self.append_recently_played_with_retry(&media)
+    }
+
+    /// 上报开播并同步记录至云端最近播放（未登录时静默跳过；applog/action 埋点异常不打断，
+    /// 最近播放写接口异常时向上返回以便日志感知）。
     pub fn report_play_start(&self, track_id: String) -> Result<(), SodaError> {
         if !self.has_cookie() || track_id.trim().is_empty() {
             return Ok(());
@@ -1185,8 +1255,7 @@ impl SodaClient {
         let _ = self
             .soda
             .report_play_action(&PlayAction::track(media.id.clone()));
-        let _ = self.soda.append_recently_played_media(&[media]);
-        Ok(())
+        self.append_recently_played_with_retry(&media)
     }
 
     /// 上报首段播放进度（applog 埋点）。
@@ -1648,6 +1717,27 @@ impl SodaClient {
         MediaRef::track(id)
     }
 
+    fn append_recently_played_with_retry(&self, media: &MediaRef) -> Result<(), SodaError> {
+        let mut attempt = 0u8;
+        loop {
+            match self
+                .soda
+                .append_recently_played_media(std::slice::from_ref(media))
+            {
+                Ok(resp) => return ensure_playlist_write_ok(&resp),
+                Err(err)
+                    if attempt == 0
+                        && (err.is_signer_failure()
+                            || err.to_string().to_ascii_lowercase().contains("timed out")) =>
+                {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
     fn media_refs_for_track_ids(&self, track_ids: &[String]) -> Vec<MediaRef> {
         track_ids
             .iter()
@@ -2098,13 +2188,10 @@ fn parse_hot_search_words(value: &serde_json::Value) -> Vec<HotSearchWord> {
     out
 }
 
-fn song_from_any_recent_item(item: &serde_json::Value) -> Option<Song> {
-    let candidate = item
-        .pointer("/entity/track")
-        .or_else(|| item.pointer("/entity/track_wrapper/track"))
-        .or_else(|| item.pointer("/resources/0/entity/track"))
-        .or_else(|| item.get("track"))
-        .unwrap_or(item);
+fn try_parse_track_candidate(candidate: &serde_json::Value) -> Option<Song> {
+    if !candidate.is_object() {
+        return None;
+    }
     if let Ok(track) = serde_json::from_value::<libresoda::soda::types::Track>(candidate.clone()) {
         if !track.id.trim().is_empty() {
             return Some(build_song_from_track(&track));
@@ -2113,18 +2200,51 @@ fn song_from_any_recent_item(item: &serde_json::Value) -> Option<Song> {
     song_from_track_json(candidate)
 }
 
-fn parse_recently_played_songs(value: &serde_json::Value) -> Vec<Song> {
-    let list = value
-        .get("media_resources")
-        .or_else(|| value.get("items"))
-        .or_else(|| value.get("records"))
-        .or_else(|| value.get("tracks"))
-        .or_else(|| value.pointer("/data/media_resources"))
-        .or_else(|| value.pointer("/data/items"))
-        .and_then(serde_json::Value::as_array);
-    let Some(items) = list else {
-        return Vec::new();
-    };
+fn looks_like_standalone_track(item: &serde_json::Value) -> bool {
+    item.get("name")
+        .or_else(|| item.get("title"))
+        .or_else(|| item.get("track_name"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        || item.get("artists").is_some()
+        || item.get("album").is_some()
+}
+
+fn song_from_any_recent_item(item: &serde_json::Value) -> Option<Song> {
+    const POINTERS: &[&str] = &[
+        "/entity/track_wrapper/track",
+        "/entity/track",
+        "/entity/playable/track",
+        "/entity/playable",
+        "/track_wrapper/track",
+        "/playable/track",
+        "/playable",
+        "/resources/0/entity/track_wrapper/track",
+        "/resources/0/entity/track",
+        "/media/track_wrapper/track",
+        "/media/track",
+        "/media",
+        "/track",
+        "/track_info",
+        "/item/entity/track_wrapper/track",
+        "/item/entity/track",
+        "/item/track",
+        "/entity",
+    ];
+    for ptr in POINTERS {
+        if let Some(candidate) = item.pointer(ptr) {
+            if let Some(song) = try_parse_track_candidate(candidate) {
+                return Some(song);
+            }
+        }
+    }
+    if looks_like_standalone_track(item) {
+        return try_parse_track_candidate(item);
+    }
+    None
+}
+
+fn extract_songs_from_recent_array(items: &[serde_json::Value]) -> Vec<Song> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for item in items {
@@ -2133,6 +2253,149 @@ fn parse_recently_played_songs(value: &serde_json::Value) -> Vec<Song> {
         };
         if seen.insert(song_track_id(&song)) {
             out.push(song);
+        }
+    }
+    out
+}
+
+fn scan_arrays_for_recent_songs(value: &serde_json::Value, depth: usize) -> Vec<Song> {
+    if depth > 4 {
+        return Vec::new();
+    }
+    match value {
+        serde_json::Value::Array(items) => {
+            let parsed = extract_songs_from_recent_array(items);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+            for item in items {
+                let nested = scan_arrays_for_recent_songs(item, depth + 1);
+                if !nested.is_empty() {
+                    return nested;
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for child in map.values() {
+                let nested = scan_arrays_for_recent_songs(child, depth + 1);
+                if !nested.is_empty() {
+                    return nested;
+                }
+            }
+        }
+        _ => {}
+    }
+    Vec::new()
+}
+
+fn parse_recently_played_songs(value: &serde_json::Value) -> Vec<Song> {
+    const LIST_POINTERS: &[&str] = &[
+        "/media_resources",
+        "/items",
+        "/records",
+        "/tracks",
+        "/media",
+        "/media_list",
+        "/recently_played_media",
+        "/recent_played_media",
+        "/recently_played",
+        "/recent_media",
+        "/recent_tracks",
+        "/resources",
+        "/list",
+        "/history",
+        "/play_history",
+        "/data/media_resources",
+        "/data/items",
+        "/data/records",
+        "/data/tracks",
+        "/data/media",
+        "/data/media_list",
+        "/data/recently_played_media",
+        "/data/recent_played_media",
+        "/data/recently_played",
+        "/data/recent_media",
+        "/data/recent_tracks",
+        "/data/resources",
+        "/data/list",
+        "/data/history",
+        "/data/play_history",
+    ];
+    for ptr in LIST_POINTERS {
+        if let Some(items) = value.pointer(ptr).and_then(serde_json::Value::as_array) {
+            let songs = extract_songs_from_recent_array(items);
+            if !songs.is_empty() {
+                return songs;
+            }
+        }
+    }
+    scan_arrays_for_recent_songs(value, 0)
+}
+
+fn describe_recently_played_shape(value: &serde_json::Value, songs: &[Song]) -> String {
+    let status_code = value
+        .get("status_code")
+        .and_then(serde_json::Value::as_i64)
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "缺失".to_string());
+    let status_msg = value
+        .pointer("/status_info/status_msg")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let top_keys: Vec<String> = value
+        .as_object()
+        .map(|obj| {
+            obj.iter()
+                .map(|(k, v)| match v {
+                    serde_json::Value::Array(arr) => format!("{k}[{}]", arr.len()),
+                    serde_json::Value::Object(sub) => {
+                        let sub_keys = sub.keys().cloned().collect::<Vec<_>>().join(",");
+                        format!("{k}{{{sub_keys}}}")
+                    }
+                    _ => k.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let sample_keys = value
+        .as_object()
+        .and_then(|obj| {
+            obj.values()
+                .find_map(|v| v.as_array().and_then(|arr| arr.first()))
+                .or_else(|| {
+                    obj.get("data")
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|data| {
+                            data.values()
+                                .find_map(|v| v.as_array().and_then(|arr| arr.first()))
+                        })
+                })
+        })
+        .and_then(serde_json::Value::as_object)
+        .map(|item| item.keys().cloned().collect::<Vec<_>>().join(", "))
+        .unwrap_or_else(|| "无数组元素".to_string());
+
+    let mut out = format!(
+        "status_code={status_code} | status_msg=\"{status_msg}\"\n顶层字段: {}\n首元素键: {}\n解析曲目数: {}",
+        if top_keys.is_empty() {
+            "非对象".to_string()
+        } else {
+            top_keys.join(", ")
+        },
+        sample_keys,
+        songs.len(),
+    );
+    if !songs.is_empty() {
+        out.push_str("\n\n-- 解析曲目 --");
+        for (idx, song) in songs.iter().take(20).enumerate() {
+            out.push_str(&format!(
+                "\n{}. [{}] {} - {} ({}s)",
+                idx + 1,
+                song_track_id(song),
+                song.name,
+                song.artist,
+                song.duration
+            ));
         }
     }
     out
@@ -2516,6 +2779,38 @@ mod tests {
         assert_eq!(songs.len(), 1);
         assert_eq!(songs[0].id, "t1");
         assert_eq!(songs[0].name, "晴天");
+
+        let recent_alt = serde_json::json!({
+            "recently_played_media": [
+                {
+                    "id": "wrapper-1",
+                    "entity": {
+                        "playable": {
+                            "id": 99887766,
+                            "name": "七里香",
+                            "duration": 299000,
+                            "artists": [{ "name": "周杰伦" }],
+                            "album": { "id": 123, "name": "七里香" }
+                        }
+                    }
+                },
+                {
+                    "media": {
+                        "track": {
+                            "id": "t3",
+                            "name": "稻香",
+                            "duration": 223000,
+                            "artists": [{ "name": "周杰伦" }]
+                        }
+                    }
+                }
+            ]
+        });
+        let alt_songs = parse_recently_played_songs(&recent_alt);
+        assert_eq!(alt_songs.len(), 2);
+        assert_eq!(alt_songs[0].id, "99887766");
+        assert_eq!(alt_songs[0].name, "七里香");
+        assert_eq!(alt_songs[1].id, "t3");
 
         let wall = serde_json::json!({
             "listen_duration": {

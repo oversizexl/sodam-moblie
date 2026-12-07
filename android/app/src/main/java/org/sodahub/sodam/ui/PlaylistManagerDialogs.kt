@@ -296,14 +296,12 @@ internal fun AddToPlaylistSheet(
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            AsyncImage(
-                                model = playlist.cover,
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                            PlaylistCoverArt(
+                                coverUrl = playlist.cover,
+                                contentDescription = playlist.name,
+                                shape = RoundedCornerShape(10.dp),
+                                iconSize = 20.dp,
+                                modifier = Modifier.size(44.dp),
                             )
                             Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                                 Text(

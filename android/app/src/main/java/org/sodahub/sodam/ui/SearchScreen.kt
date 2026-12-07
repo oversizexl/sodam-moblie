@@ -1938,14 +1938,12 @@ internal fun PlaylistRow(item: PlaylistSummary, enabled: Boolean, onClick: () ->
         if (item.name.contains("我喜欢的音乐")) {
             LikedIcon()
         } else {
-            AsyncImage(
-                model = item.cover,
-                contentDescription = null,
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
-                contentScale = ContentScale.Crop,
+            PlaylistCoverArt(
+                coverUrl = item.cover,
+                contentDescription = item.name,
+                shape = RoundedCornerShape(12.dp),
+                iconSize = 22.dp,
+                modifier = Modifier.size(48.dp),
             )
         }
         Column(
@@ -2146,15 +2144,14 @@ internal fun SearchDetailPage(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     val coverShape = if (detail.circular) CircleShape else RoundedCornerShape(16.dp)
-                    AsyncImage(
-                        model = detail.cover,
-                        contentDescription = null,
+                    PlaylistCoverArt(
+                        coverUrl = detail.cover,
+                        contentDescription = detail.title,
+                        shape = coverShape,
+                        iconSize = 36.dp,
                         modifier = Modifier
                             .size(92.dp)
-                            .shadow(8.dp, coverShape, spotColor = primary.copy(alpha = 0.35f))
-                            .clip(coverShape)
-                            .background(MaterialTheme.colorScheme.surfaceVariant),
-                        contentScale = ContentScale.Crop,
+                            .shadow(8.dp, coverShape, spotColor = primary.copy(alpha = 0.35f)),
                     )
                     Column(Modifier.weight(1f).padding(start = 16.dp)) {
                         Text(

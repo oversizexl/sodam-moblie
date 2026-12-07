@@ -96,6 +96,7 @@ internal class DiscoverState {
     var recommended by mutableStateOf<List<PlaylistGroup>>(emptyList())
     var playlists by mutableStateOf<List<PlaylistSummary>>(emptyList())
     var recentTracks by mutableStateOf<List<Track>>(emptyList())
+    var recentError by mutableStateOf("")
     var wallStats by mutableStateOf<MusicWallStats?>(null)
     var recommendedLoaded by mutableStateOf(false)
     var playlistsLoaded by mutableStateOf(false)
@@ -221,6 +222,7 @@ internal fun DiscoverScreen(
         if (!sessionReady || state.recentBusy) return
         if (!force && state.recentLoaded) return
         state.recentBusy = true
+        state.recentError = ""
         scope.launch {
             try {
                 val (recent, stats) = withContext(Dispatchers.IO) {
@@ -234,7 +236,10 @@ internal fun DiscoverScreen(
                 }
                 state.recentLoaded = true
             } catch (e: SodaException) {
-                if (force) state.status = e.readable()
+                val msg = e.readable()
+                state.recentError = msg
+                DebugLogger.w("Discover", "拉取最近播放失败: $msg", e)
+                if (force) state.status = msg
             } finally {
                 state.recentBusy = false
             }
@@ -342,13 +347,27 @@ internal fun DiscoverScreen(
                 val current = state.page
                 if (current is DiscoverPage.Tracks && current.playlist.id == playlist.id) {
                     val remaining = current.tracks.filterNot { it.id == track.id }
-                    val updatedPlaylist = current.playlist.copy(trackCount = remaining.size.toLong())
+                    val fallbackCover = remaining.firstOrNull { it.cover.isNotBlank() }?.cover.orEmpty()
+                    val nextCover = when {
+                        remaining.isEmpty() -> ""
+                        current.playlist.cover.isBlank() || current.playlist.cover == track.cover -> fallbackCover
+                        else -> current.playlist.cover
+                    }
+                    val updatedPlaylist = current.playlist.copy(
+                        trackCount = remaining.size.toLong(),
+                        cover = nextCover,
+                    )
                     state.tracksCache[playlist.id] = remaining
                     state.page = current.copy(playlist = updatedPlaylist, tracks = remaining)
                     state.playlists = state.playlists.map {
-                        if (it.id == playlist.id) it.copy(trackCount = remaining.size.toLong()) else it
+                        if (it.id == playlist.id) {
+                            it.copy(trackCount = remaining.size.toLong(), cover = nextCover)
+                        } else {
+                            it
+                        }
                     }
                 }
+                refreshMyPlaylistsQuietly()
                 state.status = "已从《${playlist.name}》移除"
             } catch (e: SodaException) {
                 state.status = e.readable()
@@ -424,7 +443,18 @@ internal fun DiscoverScreen(
                 } else {
                     state.tracksCache[playlist.id] = list
                 }
-                state.page = DiscoverPage.Tracks(playlist = playlist, tracks = list)
+                val fallbackCover = list.firstOrNull { it.cover.isNotBlank() }?.cover.orEmpty()
+                val resolvedPlaylist = if (playlist.cover.isBlank() && fallbackCover.isNotBlank()) {
+                    playlist.copy(cover = fallbackCover)
+                } else {
+                    playlist
+                }
+                if (resolvedPlaylist.cover != playlist.cover) {
+                    state.playlists = state.playlists.map {
+                        if (it.id == playlist.id && it.cover.isBlank()) it.copy(cover = resolvedPlaylist.cover) else it
+                    }
+                }
+                state.page = DiscoverPage.Tracks(playlist = resolvedPlaylist, tracks = list)
                 state.status = ""
             } catch (e: SodaException) {
                 state.status = e.readable()
@@ -522,6 +552,17 @@ internal fun DiscoverScreen(
     LaunchedEffect(sessionReady, needsLogin, state.recentLoaded) {
         if (sessionReady && !needsLogin && !state.recentLoaded && !state.recentBusy) {
             loadRecentAndStats(force = false)
+        }
+    }
+
+    val recentPlayNotice by PlaybackHub.recentPlayFlow.collectAsState()
+    LaunchedEffect(recentPlayNotice.revision) {
+        val played = recentPlayNotice.track ?: return@LaunchedEffect
+        if (recentPlayNotice.revision == 0L || played.id.isBlank()) return@LaunchedEffect
+        state.recentTracks = listOf(played) + state.recentTracks.filterNot { it.id == played.id }
+        state.recentError = ""
+        if (state.page == DiscoverPage.RecentlyPlayed && sessionReady && !needsLogin) {
+            loadRecentAndStats(force = true)
         }
     }
 
@@ -665,7 +706,7 @@ internal fun DiscoverScreen(
                     ),
                     tracks = state.recentTracks,
                     loading = state.recentBusy && state.recentTracks.isEmpty(),
-                    error = "",
+                    error = if (state.recentTracks.isEmpty()) state.recentError else "",
                     currentTrackId = currentTrackId,
                     isPlaying = isPlaying,
                     subtitleOverride = recentSubtitle,
@@ -829,7 +870,7 @@ internal fun DiscoverScreen(
                                 wallStats = state.wallStats,
                                 onClick = {
                                     state.page = DiscoverPage.RecentlyPlayed
-                                    loadRecentAndStats(force = false)
+                                    loadRecentAndStats(force = true)
                                 },
                             )
                             Spacer(Modifier.height(20.dp))
@@ -1090,10 +1131,11 @@ private fun RecommendedCarouselCard(
                 .clip(RoundedCornerShape(18.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant),
         ) {
-            AsyncImage(
-                model = playlist.cover,
+            PlaylistCoverArt(
+                coverUrl = playlist.cover,
                 contentDescription = playlist.name,
-                contentScale = ContentScale.Crop,
+                shape = RoundedCornerShape(18.dp),
+                iconSize = 42.dp,
                 modifier = Modifier.fillMaxSize(),
             )
             if (playlist.trackCount > 0) {
@@ -1142,14 +1184,12 @@ private fun DiscoverPlaylistTile(
             .padding(horizontal = 4.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AsyncImage(
-            model = playlist.cover,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .size(52.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant),
+        PlaylistCoverArt(
+            coverUrl = playlist.cover,
+            contentDescription = playlist.name,
+            shape = RoundedCornerShape(12.dp),
+            iconSize = 24.dp,
+            modifier = Modifier.size(52.dp),
         )
         Column(
             modifier = Modifier

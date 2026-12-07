@@ -464,6 +464,22 @@ fun DebugScreen(
                             }
                         },
                     ) { Text("搜索接口") }
+
+                    Button(
+                        enabled = !apiBusy,
+                        onClick = {
+                            runApiProbe("最近播放 recentlyPlayedProbe(40)") {
+                                val probe = client.recentlyPlayedProbe(40)
+                                val wall = runCatching { client.musicWallStats() }.getOrNull()
+                                buildString {
+                                    appendLine(probe)
+                                    if (wall != null) {
+                                        appendLine("\n听歌统计: 本周 ${wall.weekSeconds}s · 累计 ${wall.totalSeconds}s")
+                                    }
+                                }
+                            }
+                        },
+                    ) { Text("最近播放") }
                 }
 
                 Row(

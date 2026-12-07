@@ -530,6 +530,25 @@ fun SodamApp(
                     } catch (e: Exception) {
                         // 网络或底层临时异常：保留 cookie，下次启动再校验。
                     }
+                    if (hasSession && !PlaybackHub.isRadioActive && PlaybackHub.index in PlaybackHub.queue.indices) {
+                        val activeTrack = PlaybackHub.queue[PlaybackHub.index]
+                        if (activeTrack.id.isNotBlank()) {
+                            val isBili = PlaybackHub.currentBilibiliMatch(activeTrack.id) != null
+                            launch(Dispatchers.IO) {
+                                runCatching {
+                                    if (isBili) {
+                                        created.recordRecentlyPlayed(activeTrack.id)
+                                    } else {
+                                        created.reportPlayStart(activeTrack.id)
+                                    }
+                                }.onSuccess {
+                                    PlaybackHub.noteRecentPlay(activeTrack)
+                                }.onFailure { err ->
+                                    DebugLogger.w("Playback", "冷启动补报最近播放失败: 《${activeTrack.name}》", err)
+                                }
+                            }
+                        }
+                    }
                 }
                 if (!hasSession) {
                     homeRefreshing = false
@@ -1890,28 +1909,63 @@ fun SodamApp(
                                             withContext(Dispatchers.IO) {
                                                 active.appendPlaylistTracks(targetPlaylist.id, listOf(targetTrack.id))
                                             }
+                                            val immediateCover = targetPlaylist.cover.ifBlank { targetTrack.cover }
                                             discoverState.tracksCache.remove(targetPlaylist.id)
                                             discoverState.playlists = discoverState.playlists.map {
                                                 if (it.id == targetPlaylist.id) {
-                                                    it.copy(trackCount = it.trackCount + 1)
+                                                    it.copy(
+                                                        trackCount = it.trackCount + 1,
+                                                        cover = it.cover.ifBlank { targetTrack.cover },
+                                                    )
                                                 } else {
                                                     it
                                                 }
                                             }
                                             val curPage = discoverState.page
                                             if (curPage is org.sodahub.sodam.ui.DiscoverPage.Tracks &&
-                                                curPage.playlist.id == targetPlaylist.id &&
-                                                curPage.tracks.none { it.id == targetTrack.id }
+                                                curPage.playlist.id == targetPlaylist.id
                                             ) {
-                                                val updatedList = curPage.tracks + targetTrack
+                                                val updatedList = if (curPage.tracks.none { it.id == targetTrack.id }) {
+                                                    curPage.tracks + targetTrack
+                                                } else {
+                                                    curPage.tracks
+                                                }
+                                                val nextCover = curPage.playlist.cover.ifBlank {
+                                                    updatedList.firstOrNull { it.cover.isNotBlank() }?.cover.orEmpty()
+                                                }
                                                 discoverState.tracksCache[targetPlaylist.id] = updatedList
                                                 discoverState.page = curPage.copy(
-                                                    playlist = curPage.playlist.copy(trackCount = updatedList.size.toLong()),
+                                                    playlist = curPage.playlist.copy(
+                                                        trackCount = updatedList.size.toLong(),
+                                                        cover = nextCover,
+                                                    ),
                                                     tracks = updatedList,
                                                 )
                                             }
                                             addToPlaylistTargetTrack = null
                                             reportPlaylistFeedback("已添加到《${targetPlaylist.name}》")
+                                            scope.launch {
+                                                runCatching { withContext(Dispatchers.IO) { active.myPlaylists() } }
+                                                    .onSuccess { synced ->
+                                                        val patched = synced.map { item ->
+                                                            if (item.id == targetPlaylist.id && item.cover.isBlank() && immediateCover.isNotBlank()) {
+                                                                item.copy(cover = immediateCover)
+                                                            } else {
+                                                                item
+                                                            }
+                                                        }
+                                                        discoverState.playlists = patched
+                                                        discoverState.playlistsLoaded = true
+                                                        val pageNow = discoverState.page
+                                                        if (pageNow is org.sodahub.sodam.ui.DiscoverPage.Tracks &&
+                                                            pageNow.playlist.id == targetPlaylist.id
+                                                        ) {
+                                                            patched.firstOrNull { it.id == targetPlaylist.id }?.let { syncedItem ->
+                                                                discoverState.page = pageNow.copy(playlist = syncedItem)
+                                                            }
+                                                        }
+                                                    }
+                                            }
                                         } catch (e: SodaException) {
                                             reportPlaylistFeedback(e.readable())
                                         } finally {
@@ -1936,11 +1990,19 @@ fun SodamApp(
                                     addToPlaylistBusy = true
                                     scope.launch {
                                         try {
-                                            withContext(Dispatchers.IO) {
+                                            val createdId = withContext(Dispatchers.IO) {
                                                 active.createPlaylist(name, isPrivate, listOf(pendingTrack.id))
                                             }
                                             val refreshed = withContext(Dispatchers.IO) { active.myPlaylists() }
-                                            discoverState.playlists = refreshed
+                                            discoverState.playlists = refreshed.map { item ->
+                                                val matched = (createdId.isNotBlank() && item.id == createdId) ||
+                                                    (createdId.isBlank() && item.name == name)
+                                                if (matched && item.cover.isBlank() && pendingTrack.cover.isNotBlank()) {
+                                                    item.copy(cover = pendingTrack.cover)
+                                                } else {
+                                                    item
+                                                }
+                                            }
                                             discoverState.playlistsLoaded = true
                                             createAndAddPlaylistTrack = null
                                             reportPlaylistFeedback("已新建《$name》并加入歌曲")
