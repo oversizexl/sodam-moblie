@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -53,8 +54,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.MoreVert
@@ -91,13 +94,18 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -108,9 +116,11 @@ import org.sodahub.sodam.R
 import java.io.File
 import uniffi.sodam_ffi.AlbumSummary
 import uniffi.sodam_ffi.ArtistSummary
+import uniffi.sodam_ffi.HotSearchWord
 import uniffi.sodam_ffi.PlaylistSummary
 import uniffi.sodam_ffi.Scene
 import uniffi.sodam_ffi.SearchResults
+import uniffi.sodam_ffi.SearchSuggestion
 import uniffi.sodam_ffi.SodaClient
 import uniffi.sodam_ffi.SodaException
 import uniffi.sodam_ffi.Track
@@ -128,6 +138,7 @@ internal enum class SearchTab(val label: String) {
 @Stable
 internal class SearchState {
     var query by mutableStateOf("")
+    var submittedQuery by mutableStateOf("")
     var results by mutableStateOf<SearchResults?>(null)
     var tab by mutableStateOf(SearchTab.All)
     var busy by mutableStateOf(false)
@@ -136,6 +147,11 @@ internal class SearchState {
     var detailTracks by mutableStateOf<List<Track>>(emptyList())
     var detailLoading by mutableStateOf(false)
     var detailError by mutableStateOf("")
+    var suggestions by mutableStateOf<List<SearchSuggestion>>(emptyList())
+    var suggestLoading by mutableStateOf(false)
+    var showSuggestions by mutableStateOf(false)
+    var hotWords by mutableStateOf<List<HotSearchWord>>(emptyList())
+    var hotWordsLoaded by mutableStateOf(false)
 }
 
 /** 综合页每个分组最多预览几条，其余引导到对应 Tab。 */
@@ -204,6 +220,7 @@ internal fun SearchScreen(
     scenes: List<Scene> = emptyList(),
     onSelectScene: ((Scene) -> Unit)? = null,
     onOpenRadio: (() -> Unit)? = null,
+    onAddTrackToPlaylist: ((Track) -> Unit)? = null,
     onBack: (() -> Unit)? = null,
     onPlay: (queue: List<Track>, index: Int) -> Unit,
 ) {
@@ -229,10 +246,25 @@ internal fun SearchScreen(
         }
     }
 
+    // 启动后异步拉取一次官方热搜推荐词（非致命能力，失败静默降级）。
+    LaunchedEffect(client, state.hotWordsLoaded) {
+        if (state.hotWordsLoaded) return@LaunchedEffect
+        val words = withContext(Dispatchers.IO) {
+            runCatching { client.hotSearchWords() }.getOrDefault(emptyList())
+        }
+        if (words.isNotEmpty()) {
+            state.hotWords = words
+        }
+        state.hotWordsLoaded = true
+    }
+
     fun search(keywordOverride: String? = null) {
         val targetQuery = (keywordOverride ?: state.query).trim()
         if (targetQuery.isEmpty() || state.busy) return
         if (keywordOverride != null) state.query = targetQuery
+        state.submittedQuery = targetQuery
+        state.showSuggestions = false
+        state.suggestLoading = false
         val updatedHistory = (listOf(targetQuery) + searchHistory.filter { !it.equals(targetQuery, ignoreCase = true) }).take(12)
         searchHistory = updatedHistory
         scope.launch(Dispatchers.IO) { writeSearchHistory(historyFile, updatedHistory) }
@@ -258,8 +290,52 @@ internal fun SearchScreen(
         }
     }
 
-    BackHandler(enabled = state.detail != null || onBack != null) {
-        if (state.detail != null) state.detail = null else onBack?.invoke()
+    // 输入关键词变化后防抖请求官方实时联想接口，切词自动取消上一次未完成请求。
+    LaunchedEffect(state.query) {
+        val trimmed = state.query.trim()
+        if (trimmed.isEmpty()) {
+            state.suggestions = emptyList()
+            state.suggestLoading = false
+            state.showSuggestions = false
+            return@LaunchedEffect
+        }
+        if (state.results != null && trimmed == state.submittedQuery) {
+            state.suggestLoading = false
+            return@LaunchedEffect
+        }
+        state.suggestLoading = true
+        delay(220L)
+        try {
+            val fetched = withContext(Dispatchers.IO) { client.searchSuggest(trimmed) }
+            if (state.query.trim() == trimmed) {
+                state.suggestions = fetched
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // 实时联想属于辅助提示，网络或瞬时失败时静默降级为直达搜索与本地历史匹配。
+            if (state.query.trim() == trimmed) {
+                state.suggestions = emptyList()
+            }
+        } finally {
+            if (state.query.trim() == trimmed) {
+                state.suggestLoading = false
+            }
+        }
+    }
+
+    val trimmedQuery = state.query.trim()
+    val editingSuggestions = state.results != null && state.showSuggestions && trimmedQuery.isNotEmpty()
+
+    BackHandler(enabled = state.detail != null || editingSuggestions || onBack != null) {
+        when {
+            state.detail != null -> state.detail = null
+            editingSuggestions -> {
+                state.showSuggestions = false
+                focusManager.clearFocus()
+            }
+            else -> onBack?.invoke()
+        }
     }
 
     LaunchedEffect(state.detail) {
@@ -312,6 +388,7 @@ internal fun SearchScreen(
                 onPlay = { index -> onPlay(state.detailTracks, index) },
                 currentTrackId = currentTrackId,
                 isPlaying = isPlaying,
+                onAddTrackToPlaylist = onAddTrackToPlaylist,
                 applySystemBars = false,
                 bottomInset = effectiveBottomInset,
             )
@@ -339,21 +416,41 @@ internal fun SearchScreen(
                         query = state.query,
                         focused = searchFocused,
                         busy = state.busy,
-                        onFocusChanged = { searchFocused = it },
+                        onFocusChanged = { isFocused ->
+                            searchFocused = isFocused
+                            if (isFocused && state.results != null && state.query.trim().isNotEmpty() &&
+                                state.query.trim() != state.submittedQuery
+                            ) {
+                                state.showSuggestions = true
+                            }
+                        },
                         onQueryChange = { next ->
                             state.query = next
-                            if (next.isEmpty()) state.results = null
+                            val nextTrimmed = next.trim()
+                            if (nextTrimmed.isEmpty()) {
+                                state.results = null
+                                state.submittedQuery = ""
+                                state.suggestions = emptyList()
+                                state.suggestLoading = false
+                                state.showSuggestions = false
+                            } else {
+                                state.showSuggestions = true
+                            }
                         },
                         onClear = {
                             state.query = ""
+                            state.submittedQuery = ""
                             state.results = null
+                            state.suggestions = emptyList()
+                            state.suggestLoading = false
+                            state.showSuggestions = false
                         },
                         onSubmit = { search() },
                     )
 
-                    // 2. 仅在存在搜索结果时才展示滑动分类指示器（起始页绝不空摆）
+                    // 2. 仅在存在搜索结果且未处于重新输入联想态时展示滑动分类指示器
                     AnimatedVisibility(
-                        visible = state.results != null,
+                        visible = state.results != null && !editingSuggestions,
                         enter = expandVertically(tween(220)) + fadeIn(tween(200)),
                         exit = shrinkVertically(tween(180)) + fadeOut(tween(140)),
                     ) {
@@ -368,28 +465,47 @@ internal fun SearchScreen(
                         }
                     }
 
-                    Spacer(Modifier.height(if (state.results != null) 4.dp else 8.dp))
+                    Spacer(Modifier.height(if (state.results != null && !editingSuggestions) 4.dp else 8.dp))
                 }
 
-                if (isScrolled) {
+                if (isScrolled && !editingSuggestions) {
                     HorizontalDivider(
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f),
                     )
                 }
 
-                // 3. 主体内容区：加载骨架 / 丰富起始页 / 分层结果岛屿
+                // 3. 主体内容区：加载骨架 / 结果页编辑实时联想 / 丰富起始页 / 分层结果岛屿
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when {
+                        editingSuggestions -> SearchSuggestionsPanel(
+                            query = trimmedQuery,
+                            searchHistory = searchHistory,
+                            suggestions = state.suggestions,
+                            suggestLoading = state.suggestLoading,
+                            bottomInset = effectiveBottomInset,
+                            onQuerySearch = { keyword -> search(keyword) },
+                            onFillQuery = { keyword ->
+                                state.query = keyword
+                                state.showSuggestions = true
+                            },
+                        )
                         state.busy && state.results == null -> SearchLoadingSkeleton(
                             bottomInset = effectiveBottomInset,
                         )
                         state.results == null -> SearchLandingContent(
                             query = state.query,
                             searchHistory = searchHistory,
+                            hotWords = state.hotWords,
+                            suggestions = state.suggestions,
+                            suggestLoading = state.suggestLoading,
                             scenes = scenes,
                             scrollState = landingScrollState,
                             bottomInset = effectiveBottomInset,
                             onQuerySearch = { keyword -> search(keyword) },
+                            onFillQuery = { keyword ->
+                                state.query = keyword
+                                state.showSuggestions = true
+                            },
                             onClearHistory = {
                                 searchHistory = emptyList()
                                 scope.launch(Dispatchers.IO) { writeSearchHistory(historyFile, emptyList()) }
@@ -410,6 +526,7 @@ internal fun SearchScreen(
                             bottomInset = effectiveBottomInset,
                             currentTrackId = currentTrackId,
                             isPlaying = isPlaying,
+                            onAddTrackToPlaylist = onAddTrackToPlaylist,
                             onSelectTab = { state.tab = it },
                             onOpenDetail = { state.detail = it },
                             onPlay = onPlay,
@@ -645,26 +762,292 @@ private fun SearchCategoryTabBar(
     }
 }
 
+/** 结果页编辑状态下的全屏实时联想列表容器。 */
+@Composable
+private fun SearchSuggestionsPanel(
+    query: String,
+    searchHistory: List<String>,
+    suggestions: List<SearchSuggestion>,
+    suggestLoading: Boolean,
+    bottomInset: Dp,
+    onQuerySearch: (String) -> Unit,
+    onFillQuery: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp)
+            .padding(bottom = bottomInset + 12.dp),
+    ) {
+        SearchSuggestionCard(
+            trimmedQuery = query,
+            searchHistory = searchHistory,
+            suggestions = suggestions,
+            suggestLoading = suggestLoading,
+            onQuerySearch = onQuerySearch,
+            onFillQuery = onFillQuery,
+        )
+    }
+}
+
+/** 实时搜索联想岛屿卡片：直达搜索入口 + 本地历史命中 + 官方 `/luna/pc/sug` 联想词列表。 */
+@Composable
+private fun SearchSuggestionCard(
+    trimmedQuery: String,
+    searchHistory: List<String>,
+    suggestions: List<SearchSuggestion>,
+    suggestLoading: Boolean,
+    onQuerySearch: (String) -> Unit,
+    onFillQuery: (String) -> Unit,
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val highlightColor = if (isDark) lerp(primary, Color.White, 0.24f) else primary
+
+    val matchedHistory = remember(trimmedQuery, searchHistory) {
+        searchHistory
+            .filter { it.contains(trimmedQuery, ignoreCase = true) }
+            .take(3)
+    }
+    val dedupSuggestions = remember(matchedHistory, suggestions) {
+        val historySet = matchedHistory.mapTo(HashSet()) { it.lowercase() }
+        suggestions.filter { it.text.lowercase() !in historySet }
+    }
+
+    IslandCard(contentPadding = PaddingValues(6.dp)) {
+        // 1. 直达搜索首行
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .clickable { onQuerySearch(trimmedQuery) }
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(primary.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Search,
+                    contentDescription = null,
+                    tint = primary,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Text(
+                text = "搜索 “$trimmedQuery”",
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = highlightColor,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (suggestLoading) {
+                CircularProgressIndicator(
+                    strokeWidth = 1.8.dp,
+                    color = primary.copy(alpha = 0.75f),
+                    modifier = Modifier.size(15.dp),
+                )
+            } else {
+                Icon(
+                    painter = painterResource(R.drawable.ic_chevron_right),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+
+        // 2. 命中的本地历史搜索
+        matchedHistory.forEach { hit ->
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
+            )
+            SearchSuggestionRow(
+                text = hit,
+                query = trimmedQuery,
+                contentType = "history",
+                tagLabel = "历史",
+                highlightColor = highlightColor,
+                isDark = isDark,
+                onClick = { onQuerySearch(hit) },
+                onFill = { onFillQuery(hit) },
+            )
+        }
+
+        // 3. 官方实时联想建议
+        dedupSuggestions.forEach { item ->
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
+            )
+            SearchSuggestionRow(
+                text = item.text,
+                query = trimmedQuery,
+                contentType = item.contentType,
+                tagLabel = suggestionTypeLabel(item.contentType),
+                highlightColor = highlightColor,
+                isDark = isDark,
+                onClick = { onQuerySearch(item.text) },
+                onFill = { onFillQuery(item.text) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SearchSuggestionRow(
+    text: String,
+    query: String,
+    contentType: String,
+    tagLabel: String?,
+    highlightColor: Color,
+    isDark: Boolean,
+    onClick: () -> Unit,
+    onFill: () -> Unit,
+) {
+    val iconRes = when (contentType) {
+        "track", "album" -> R.drawable.ic_music_note
+        "artist" -> R.drawable.ic_headphones
+        "playlist" -> R.drawable.ic_discover
+        else -> null
+    }
+    val annotated = remember(text, query, highlightColor) {
+        buildHighlightedSuggestion(text, query, highlightColor)
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (iconRes != null) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                modifier = Modifier.size(17.dp),
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Filled.Search,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                modifier = Modifier.size(17.dp),
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = annotated,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (!tagLabel.isNullOrBlank()) {
+            Spacer(Modifier.width(8.dp))
+            val tagBg = if (isDark) {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.75f)
+            }
+            Text(
+                text = tagLabel,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(tagBg)
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                maxLines = 1,
+            )
+        }
+        if (!text.equals(query, ignoreCase = true)) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onFill)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "↖",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                )
+            }
+        }
+    }
+}
+
+private fun suggestionTypeLabel(contentType: String): String? = when (contentType) {
+    "track" -> "单曲"
+    "artist" -> "歌手"
+    "playlist" -> "歌单"
+    "album" -> "专辑"
+    else -> null
+}
+
+private fun buildHighlightedSuggestion(
+    text: String,
+    query: String,
+    highlightColor: Color,
+): AnnotatedString = buildAnnotatedString {
+    if (query.isEmpty()) {
+        append(text)
+        return@buildAnnotatedString
+    }
+    var cursor = 0
+    while (cursor < text.length) {
+        val idx = text.indexOf(query, startIndex = cursor, ignoreCase = true)
+        if (idx < 0) {
+            append(text.substring(cursor))
+            break
+        }
+        if (idx > cursor) {
+            append(text.substring(cursor, idx))
+        }
+        val endIdx = (idx + query.length).coerceAtMost(text.length)
+        withStyle(SpanStyle(color = highlightColor, fontWeight = FontWeight.SemiBold)) {
+            append(text.substring(idx, endIdx))
+        }
+        cursor = endIdx
+    }
+}
+
 /** 搜索起始发现页：输入即联想 + 最近搜索 + 探索曲风词条 + 官方场景直达/电台入口。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SearchLandingContent(
     query: String,
     searchHistory: List<String>,
+    hotWords: List<HotSearchWord>,
+    suggestions: List<SearchSuggestion>,
+    suggestLoading: Boolean,
     scenes: List<Scene>,
     scrollState: androidx.compose.foundation.ScrollState,
     bottomInset: Dp,
     onQuerySearch: (String) -> Unit,
+    onFillQuery: (String) -> Unit,
     onClearHistory: () -> Unit,
     onRemoveHistory: (String) -> Unit,
     onSelectScene: ((Scene) -> Unit)?,
     onOpenRadio: (() -> Unit)?,
 ) {
     val trimmedQuery = query.trim()
-    val matchedHistory = remember(trimmedQuery, searchHistory) {
-        if (trimmedQuery.isEmpty()) emptyList()
-        else searchHistory.filter { it.contains(trimmedQuery, ignoreCase = true) }
-    }
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val (historyChipBg, historyChipBorder) = neutralChipColors(isDark)
 
     Column(
         modifier = Modifier
@@ -674,78 +1057,16 @@ private fun SearchLandingContent(
             .padding(bottom = bottomInset + 12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // 1. 输入联想区：用户输入时即时提供“直达搜索 + 本地历史联想”
+        // 1. 输入联想区：用户输入时即时提供“直达搜索 + 本地历史 + 官方实时联想”
         if (trimmedQuery.isNotEmpty()) {
-            IslandCard(contentPadding = PaddingValues(6.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable { onQuerySearch(trimmedQuery) }
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Search,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        text = "搜索 “$trimmedQuery”",
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Icon(
-                        painter = painterResource(R.drawable.ic_chevron_right),
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                matchedHistory.forEach { hit ->
-                    HorizontalDivider(
-                        modifier = Modifier.padding(horizontal = 12.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable { onQuerySearch(hit) }
-                            .padding(horizontal = 12.dp, vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Search,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                            modifier = Modifier.size(17.dp),
-                        )
-                        Spacer(Modifier.width(14.dp))
-                        Text(
-                            text = hit,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
+            SearchSuggestionCard(
+                trimmedQuery = trimmedQuery,
+                searchHistory = searchHistory,
+                suggestions = suggestions,
+                suggestLoading = suggestLoading,
+                onQuerySearch = onQuerySearch,
+                onFillQuery = onFillQuery,
+            )
         }
 
         // 2. 最近搜索记录岛屿卡片
@@ -766,10 +1087,10 @@ private fun SearchLandingContent(
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(16.dp))
-                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.72f))
+                                    .background(historyChipBg)
                                     .border(
-                                        0.8.dp,
-                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                        if (isDark) 0.9.dp else 0.8.dp,
+                                        historyChipBorder,
                                         RoundedCornerShape(16.dp),
                                     )
                                     .bounceClick(scaleDown = 0.95f) { onQuerySearch(keyword) }
@@ -791,6 +1112,56 @@ private fun SearchLandingContent(
                                         .size(14.dp)
                                         .clickable { onRemoveHistory(keyword) },
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2.5 官方热门搜索（来自 /luna/suggest-words/default）
+        if (hotWords.isNotEmpty()) {
+            val primary = MaterialTheme.colorScheme.primary
+            Column {
+                SectionLabel(title = "热门搜索", subtitle = "实时榜单")
+                IslandCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        hotWords.chunked(2).forEachIndexed { rowIdx, pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                pair.forEachIndexed { colIdx, item ->
+                                    val rank = rowIdx * 2 + colIdx + 1
+                                    Row(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { onQuerySearch(item.keyword) }
+                                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "$rank",
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontWeight = FontWeight.Bold,
+                                            ),
+                                            color = if (rank <= 3) primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                            modifier = Modifier.width(20.dp),
+                                        )
+                                        Text(
+                                            text = item.keyword,
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontWeight = if (rank <= 3) FontWeight.SemiBold else FontWeight.Normal,
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
                             }
                         }
                     }
@@ -840,15 +1211,7 @@ private fun SearchLandingContent(
                                     },
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        AsyncImage(
-                                            model = scene.cover,
-                                            contentDescription = null,
-                                            modifier = Modifier
-                                                .size(40.dp)
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .background(MaterialTheme.colorScheme.surfaceVariant),
-                                            contentScale = ContentScale.Crop,
-                                        )
+                                        SceneModeIconBadge(coverUrl = scene.cover)
                                         Spacer(Modifier.width(10.dp))
                                         Column(Modifier.weight(1f)) {
                                             Text(
@@ -981,6 +1344,7 @@ private fun SearchResultsContent(
     bottomInset: Dp,
     currentTrackId: String?,
     isPlaying: Boolean,
+    onAddTrackToPlaylist: ((Track) -> Unit)? = null,
     onSelectTab: (SearchTab) -> Unit,
     onOpenDetail: (SearchDetail) -> Unit,
     onPlay: (queue: List<Track>, index: Int) -> Unit,
@@ -1054,6 +1418,7 @@ private fun SearchResultsContent(
                                         enabled = !busy,
                                         isCurrent = track.id == currentTrackId,
                                         isPlaying = isPlaying,
+                                        onAddToPlaylist = onAddTrackToPlaylist,
                                         onClick = { onPlay(found.tracks, idx) },
                                     )
                                 }
@@ -1138,6 +1503,7 @@ private fun SearchResultsContent(
                                 index = index,
                                 isCurrent = track.id == currentTrackId,
                                 isPlaying = isPlaying,
+                                onAddToPlaylist = onAddTrackToPlaylist,
                                 onClick = { onPlay(found.tracks, index) },
                             )
                         }
@@ -1325,6 +1691,9 @@ internal fun TrackRow(
     index: Int? = null,
     isCurrent: Boolean = false,
     isPlaying: Boolean = false,
+    onAddToPlaylist: ((Track) -> Unit)? = null,
+    extraMenuLabel: String? = null,
+    onExtraMenuAction: ((Track) -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val rowBg = if (isCurrent) {
@@ -1489,6 +1858,45 @@ internal fun TrackRow(
                             }
                         },
                     )
+                    if (onAddToPlaylist != null) {
+                        DropdownMenuItem(
+                            text = { Text("添加到歌单") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.Add,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                menuOpen = false
+                                onAddToPlaylist(track)
+                            },
+                        )
+                    }
+                    if (!extraMenuLabel.isNullOrBlank() && onExtraMenuAction != null) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = extraMenuLabel,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Filled.Delete,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                menuOpen = false
+                                onExtraMenuAction(track)
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -1683,7 +2091,13 @@ internal fun SearchDetailPage(
     currentTrackId: String? = null,
     isPlaying: Boolean = false,
     subtitleOverride: String? = null,
+    headerTitle: String = "详情",
+    headerActions: @Composable RowScope.() -> Unit = {},
+    emptyHint: String = "没有可播放的曲目",
     showDownloadAll: Boolean = true,
+    onAddTrackToPlaylist: ((Track) -> Unit)? = null,
+    extraTrackMenuLabel: String? = null,
+    onExtraTrackMenuAction: ((Track) -> Unit)? = null,
     applySystemBars: Boolean = true,
     bottomInset: androidx.compose.ui.unit.Dp = 24.dp,
 ) {
@@ -1700,7 +2114,11 @@ internal fun SearchDetailPage(
             )
             .padding(horizontal = 16.dp),
     ) {
-        ScreenHeader("详情", onBack = onBack)
+        ScreenHeader(
+            title = headerTitle,
+            onBack = onBack,
+            actions = headerActions,
+        )
 
         // 沉浸式头部卡片
         Box(
@@ -1873,7 +2291,7 @@ internal fun SearchDetailPage(
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(vertical = 16.dp),
             )
-            tracks.isEmpty() -> EmptyHint("没有可播放的曲目")
+            tracks.isEmpty() -> EmptyHint(emptyHint)
             else -> LazyColumn(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 contentPadding = PaddingValues(bottom = bottomInset),
@@ -1885,6 +2303,9 @@ internal fun SearchDetailPage(
                         index = index,
                         isCurrent = track.id == currentTrackId,
                         isPlaying = isPlaying,
+                        onAddToPlaylist = onAddTrackToPlaylist,
+                        extraMenuLabel = extraTrackMenuLabel,
+                        onExtraMenuAction = onExtraTrackMenuAction,
                         onClick = { onPlay(index) },
                     )
                 }
