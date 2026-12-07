@@ -96,9 +96,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.sodahub.sodam.ui.AboutScreen
+import org.sodahub.sodam.ui.AddToPlaylistSheet
 import org.sodahub.sodam.ui.AuthSessionMonitor
 import org.sodahub.sodam.ui.BilibiliAudioRepository
 import org.sodahub.sodam.ui.CachedAudio
+import org.sodahub.sodam.ui.CreateOrEditPlaylistDialog
 import org.sodahub.sodam.ui.DebugLogger
 import org.sodahub.sodam.ui.DebugScreen
 import org.sodahub.sodam.ui.DiscoverScreen
@@ -153,6 +155,8 @@ import org.sodahub.sodam.ui.readCookie
 import org.sodahub.sodam.ui.readDebugLogging
 import org.sodahub.sodam.ui.readDebugMode
 import org.sodahub.sodam.ui.readGuideDebug
+import org.sodahub.sodam.ui.readKaraokeLyricsEnabled
+import org.sodahub.sodam.ui.writeKaraokeLyricsEnabled
 import org.sodahub.sodam.ui.readGuideSeen
 import org.sodahub.sodam.ui.readHapticLevel
 import org.sodahub.sodam.ui.readHomeQueue
@@ -297,6 +301,13 @@ fun SodamApp(
         BilibiliAudioRepository.setCustomCookie(ck)
         mutableStateOf(ck.isNotBlank())
     }
+    val karaokeLyricsFile = remember(lyricOffsetsFile) {
+        val parent = java.io.File(lyricOffsetsFile).parentFile ?: java.io.File(".")
+        java.io.File(parent, "karaoke_lyrics.flag").absolutePath
+    }
+    var karaokeLyricsEnabled by remember {
+        mutableStateOf(readKaraokeLyricsEnabled(karaokeLyricsFile))
+    }
 
     SodamTheme(themeMode, themeColor, paletteStyle, uiStyle) {
         var client by remember { mutableStateOf<SodaClient?>(null) }
@@ -375,6 +386,9 @@ fun SodamApp(
         var updateDownloadError by remember { mutableStateOf("") }
         var sessionExpiredPrompt by remember { mutableStateOf<String?>(null) }
         var authPromptShown by remember { mutableStateOf(false) }
+        var addToPlaylistTargetTrack by remember { mutableStateOf<Track?>(null) }
+        var addToPlaylistBusy by remember { mutableStateOf(false) }
+        var createAndAddPlaylistTrack by remember { mutableStateOf<Track?>(null) }
 
         val context = LocalContext.current
         LaunchedEffect(Unit) {
@@ -616,6 +630,9 @@ fun SodamApp(
                     LikedTracks.attach(null)
                     discoverState.recommendedLoaded = false
                     discoverState.playlistsLoaded = false
+                    discoverState.recentLoaded = false
+                    discoverState.recentTracks = emptyList()
+                    discoverState.wallStats = null
                 }
                 val isServerExpiredCode = detail.contains("1000016") ||
                     detail.contains("1000006") ||
@@ -932,8 +949,44 @@ fun SodamApp(
                 // 重置发现页“已加载”标记，重新登录后能再次拉取。
                 discoverState.recommendedLoaded = false
                 discoverState.playlistsLoaded = false
+                discoverState.recentLoaded = false
+                discoverState.recentTracks = emptyList()
+                discoverState.wallStats = null
                 discoverState.status = ""
                 homeStatus = "已退出登录"
+            }
+        }
+
+        fun reportPlaylistFeedback(message: String) {
+            when (tab) {
+                RootTab.Home -> homeStatus = message
+                RootTab.Search -> searchState.status = message
+                RootTab.Discover -> discoverState.status = message
+                RootTab.Settings, RootTab.Debug -> homeStatus = message
+            }
+        }
+
+        fun requestAddToPlaylist(targetTrack: Track) {
+            val active = client ?: return
+            if (!hasSession) {
+                reportPlaylistFeedback("请先登录账号后再添加到歌单")
+                return
+            }
+            addToPlaylistTargetTrack = targetTrack
+            if (!discoverState.playlistsLoaded && !discoverState.playlistsBusy) {
+                discoverState.playlistsBusy = true
+                scope.launch {
+                    try {
+                        val list = withContext(Dispatchers.IO) { active.myPlaylists() }
+                        discoverState.playlists = list
+                        if (list.isNotEmpty()) {
+                            discoverState.playlistsLoaded = true
+                        }
+                    } catch (_: SodaException) {
+                    } finally {
+                        discoverState.playlistsBusy = false
+                    }
+                }
             }
         }
 
@@ -1446,6 +1499,7 @@ fun SodamApp(
                                     backdropAlpha = backdropAlpha,
                                     hapticLevel = hapticLevel,
                                     playButtonStyle = playButtonStyle,
+                                    karaokeLyricsEnabled = karaokeLyricsEnabled,
                                     bottomInset = homeBottomInset,
                                     onLoadScenes = { loadScenes() },
                                     onSelectScene = { scene -> selectScene(scene) },
@@ -1477,6 +1531,13 @@ fun SodamApp(
                                             Bundle().apply { putString(ARG_MODE, mode.name) },
                                         )
                                     },
+                                    onKaraokeLyricsChange = { enabled ->
+                                        karaokeLyricsEnabled = enabled
+                                        scope.launch(Dispatchers.IO) {
+                                            writeKaraokeLyricsEnabled(karaokeLyricsFile, enabled)
+                                        }
+                                    },
+                                    onAddTrackToPlaylist = { track -> requestAddToPlaylist(track) },
                                     onLoadMore = { loadMoreQueue(active) },
                                     onRefresh = { refreshHome(active) },
                                     onOpenAlbumForTrack = { t -> page = RootPage.TrackAlbumLookup(t) },
@@ -1525,6 +1586,7 @@ fun SodamApp(
                                         tab = RootTab.Home
                                     },
                                     onOpenRadio = { page = RootPage.Radio },
+                                    onAddTrackToPlaylist = { track -> requestAddToPlaylist(track) },
                                     onPlay = { queue, index ->
                                         // 搜索/详情页的队列播完后继续接首页推荐，别在最后一首停住。
                                         startPlay(queue, index, HOME_RECOMMEND)
@@ -1545,6 +1607,7 @@ fun SodamApp(
                                         startPlay(queue, index, request)
                                         tab = RootTab.Home
                                     },
+                                    onAddTrackToPlaylist = { track -> requestAddToPlaylist(track) },
                                     activeRadioId = activeRadio?.id,
                                     radioIsPlaying = radioIsPlaying,
                                     onPlayRadio = { station, list -> playRadioStation(station, list) },
@@ -1808,6 +1871,84 @@ fun SodamApp(
                                     val tag = updateTarget.versionTag
                                     scope.launch(Dispatchers.IO) {
                                         writeIgnoredUpdateVersion(ignoredUpdateFile, tag)
+                                    }
+                                },
+                            )
+                        }
+
+                        addToPlaylistTargetTrack?.let { targetTrack ->
+                            AddToPlaylistSheet(
+                                track = targetTrack,
+                                playlists = discoverState.playlists,
+                                busy = addToPlaylistBusy || discoverState.playlistsBusy,
+                                onDismiss = { addToPlaylistTargetTrack = null },
+                                onSelectPlaylist = { targetPlaylist ->
+                                    if (addToPlaylistBusy) return@AddToPlaylistSheet
+                                    addToPlaylistBusy = true
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) {
+                                                active.appendPlaylistTracks(targetPlaylist.id, listOf(targetTrack.id))
+                                            }
+                                            discoverState.tracksCache.remove(targetPlaylist.id)
+                                            discoverState.playlists = discoverState.playlists.map {
+                                                if (it.id == targetPlaylist.id) {
+                                                    it.copy(trackCount = it.trackCount + 1)
+                                                } else {
+                                                    it
+                                                }
+                                            }
+                                            val curPage = discoverState.page
+                                            if (curPage is org.sodahub.sodam.ui.DiscoverPage.Tracks &&
+                                                curPage.playlist.id == targetPlaylist.id &&
+                                                curPage.tracks.none { it.id == targetTrack.id }
+                                            ) {
+                                                val updatedList = curPage.tracks + targetTrack
+                                                discoverState.tracksCache[targetPlaylist.id] = updatedList
+                                                discoverState.page = curPage.copy(
+                                                    playlist = curPage.playlist.copy(trackCount = updatedList.size.toLong()),
+                                                    tracks = updatedList,
+                                                )
+                                            }
+                                            addToPlaylistTargetTrack = null
+                                            reportPlaylistFeedback("已添加到《${targetPlaylist.name}》")
+                                        } catch (e: SodaException) {
+                                            reportPlaylistFeedback(e.readable())
+                                        } finally {
+                                            addToPlaylistBusy = false
+                                        }
+                                    }
+                                },
+                                onRequestCreatePlaylist = {
+                                    addToPlaylistTargetTrack = null
+                                    createAndAddPlaylistTrack = targetTrack
+                                },
+                            )
+                        }
+
+                        createAndAddPlaylistTrack?.let { pendingTrack ->
+                            CreateOrEditPlaylistDialog(
+                                editingPlaylist = null,
+                                busy = addToPlaylistBusy,
+                                onDismiss = { createAndAddPlaylistTrack = null },
+                                onConfirm = { name, isPrivate ->
+                                    if (addToPlaylistBusy) return@CreateOrEditPlaylistDialog
+                                    addToPlaylistBusy = true
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) {
+                                                active.createPlaylist(name, isPrivate, listOf(pendingTrack.id))
+                                            }
+                                            val refreshed = withContext(Dispatchers.IO) { active.myPlaylists() }
+                                            discoverState.playlists = refreshed
+                                            discoverState.playlistsLoaded = true
+                                            createAndAddPlaylistTrack = null
+                                            reportPlaylistFeedback("已新建《$name》并加入歌曲")
+                                        } catch (e: SodaException) {
+                                            reportPlaylistFeedback(e.readable())
+                                        } finally {
+                                            addToPlaylistBusy = false
+                                        }
                                     }
                                 },
                             )

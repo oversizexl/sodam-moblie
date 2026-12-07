@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
@@ -33,12 +34,14 @@ import org.sodahub.sodam.ui.AuthSessionMonitor
 import org.sodahub.sodam.ui.BilibiliAudioRepository
 import org.sodahub.sodam.ui.BilibiliCandidate
 import org.sodahub.sodam.ui.DebugLogger
+import org.sodahub.sodam.ui.LyricsCache
 import org.sodahub.sodam.ui.RadioProgram
 import org.sodahub.sodam.ui.RadioRepository
 import org.sodahub.sodam.ui.RadioStation
 import uniffi.sodam_ffi.SodaClient
 import uniffi.sodam_ffi.Track
 import java.io.File
+import java.util.concurrent.Executors
 
 private const val OPEN_APP_REQUEST = 1
 
@@ -74,6 +77,16 @@ class PlaybackService : MediaSessionService() {
     private var radioRetryRunnable: Runnable? = null
     private var radioProgramTimerRunnable: Runnable? = null
 
+    /** 云端播放行为与听歌时长异步上报追踪（独立后台单线程串行执行，不阻塞播放）。 */
+    private val reportExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "sodam-play-report").apply { isDaemon = true }
+    }
+    private var activeReportTrackId: String? = null
+    private var activeReportDurationSec: Double = 0.0
+    private var activePlayStartedAtElapsedMs: Long = 0L
+    private var activeAccumulatedPlayMs: Long = 0L
+    private var activeProgressReported: Boolean = false
+
     override fun onCreate() {
         super.onCreate()
         // 与参考实现一致：标准 Media3 通知，三键布局（上一首 / 播放暂停 / 下一首），
@@ -97,7 +110,10 @@ class PlaybackService : MediaSessionService() {
         }
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (!PlaybackHub.isRadioActive) return
+                if (!PlaybackHub.isRadioActive) {
+                    onMusicPlayingChanged(isPlaying)
+                    return
+                }
                 if (!isPlaying) {
                     // 暂停电台时暂停后台节目单定时轮询，避免后台反复唤醒拉接口。
                     radioProgramTimerRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -413,6 +429,7 @@ class PlaybackService : MediaSessionService() {
         nextQueueIndex = null
         nextResolved = null
         val gen = generation
+        LyricsCache.warmup(client, track.id)
         Thread {
             val resolved = resolvePlaybackMedia(client, track, forceBvid)
             mainHandler.post {
@@ -436,6 +453,7 @@ class PlaybackService : MediaSessionService() {
                 PlaybackHub.rememberQuality(track.id, resolved.quality)
                 if (resolved.bilibiliCandidate != null) {
                     PlaybackHub.rememberBilibiliMatch(track.id, resolved.bilibiliCandidate)
+                    LyricsCache.warmup(client, track.id, resolved.bilibiliCandidate)
                 } else {
                     PlaybackHub.clearBilibiliMatch(track.id)
                 }
@@ -447,6 +465,7 @@ class PlaybackService : MediaSessionService() {
                 player.setMediaItems(listOf(mediaItemFor(track, resolved.uri)), 0, 0L)
                 player.prepare()
                 player.play()
+                beginTrackPlaybackReport(track, isBilibili = resolved.bilibiliCandidate != null)
                 scheduleNext(index)
                 prefetchAround(index)
                 maybeAppendMore(index)
@@ -516,6 +535,7 @@ class PlaybackService : MediaSessionService() {
         }
         mainHandler.post {
             if (PlaybackHub.index != index) return@post
+            beginTrackPlaybackReport(track, isBilibili = resolved?.bilibiliCandidate != null)
             scheduleNext(index)
             prefetchAround(index)
             maybeAppendMore(index)
@@ -566,10 +586,18 @@ class PlaybackService : MediaSessionService() {
         }
         if (PlaybackHub.loading) return
         if (PlaybackHub.mode == PlaybackMode.SingleLoop) {
+            flushTrackPlaybackReport(finished = true)
             player.seekTo(0)
             player.play()
+            PlaybackHub.queue.getOrNull(PlaybackHub.index)?.let { current ->
+                beginTrackPlaybackReport(
+                    current,
+                    isBilibili = PlaybackHub.currentBilibiliMatch(current.id) != null,
+                )
+            }
             return
         }
+        flushTrackPlaybackReport(finished = true)
         // 正常情况下预解析项会自动接上；走到这里说明下一首没排上（解析失败/队列耗尽），兜底续播。
         val next = PlaybackHub.nextIndex(
             PlaybackHub.index,
@@ -635,6 +663,7 @@ class PlaybackService : MediaSessionService() {
 
     private fun playRadioAt(index: Int) {
         val station = PlaybackHub.radioQueue.getOrNull(index) ?: return
+        flushTrackPlaybackReport(finished = false)
         // 作废所有在途汽水歌曲预取与旧电台定时器。
         cancelRadioTimers()
         radioRetryCount = 0
@@ -900,12 +929,88 @@ class PlaybackService : MediaSessionService() {
         mediaSession
 
     override fun onDestroy() {
+        flushTrackPlaybackReport(finished = false)
         cancelRadioTimers()
+        reportExecutor.shutdown()
         mediaSession?.run {
             player.release()
             release()
         }
         mediaSession = null
         super.onDestroy()
+    }
+
+    private fun beginTrackPlaybackReport(track: Track, isBilibili: Boolean) {
+        flushTrackPlaybackReport(finished = false)
+        if (isBilibili || track.id.isBlank()) return
+        activeReportTrackId = track.id
+        activeReportDurationSec = track.duration.toDouble().coerceAtLeast(0.0)
+        activePlayStartedAtElapsedMs = SystemClock.elapsedRealtime()
+        activeAccumulatedPlayMs = 0L
+        activeProgressReported = false
+        val client = PlaybackHub.client ?: return
+        submitReportTask {
+            client.reportPlayStart(track.id)
+        }
+    }
+
+    private fun onMusicPlayingChanged(isPlaying: Boolean) {
+        val trackId = activeReportTrackId ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (isPlaying) {
+            if (activePlayStartedAtElapsedMs == 0L) {
+                activePlayStartedAtElapsedMs = now
+            }
+            return
+        }
+        if (activePlayStartedAtElapsedMs > 0L) {
+            activeAccumulatedPlayMs += (now - activePlayStartedAtElapsedMs).coerceAtLeast(0L)
+            activePlayStartedAtElapsedMs = 0L
+        }
+        if (!activeProgressReported && activeAccumulatedPlayMs >= 5_000L && activeReportDurationSec > 0.0) {
+            activeProgressReported = true
+            val posSec = (activeAccumulatedPlayMs / 1000.0).coerceAtMost(activeReportDurationSec)
+            val durSec = activeReportDurationSec
+            val client = PlaybackHub.client ?: return
+            submitReportTask {
+                client.reportPlayProgress(trackId, posSec, durSec)
+            }
+        }
+    }
+
+    private fun flushTrackPlaybackReport(finished: Boolean) {
+        val trackId = activeReportTrackId ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (activePlayStartedAtElapsedMs > 0L) {
+            activeAccumulatedPlayMs += (now - activePlayStartedAtElapsedMs).coerceAtLeast(0L)
+            activePlayStartedAtElapsedMs = 0L
+        }
+        val totalPlayedMs = activeAccumulatedPlayMs
+        val durSec = activeReportDurationSec
+        val needProgress = !activeProgressReported && totalPlayedMs >= 5_000L && durSec > 0.0
+
+        activeReportTrackId = null
+        activeReportDurationSec = 0.0
+        activeAccumulatedPlayMs = 0L
+        activeProgressReported = false
+
+        if (totalPlayedMs < 1_000L) return
+        val client = PlaybackHub.client ?: return
+        submitReportTask {
+            if (needProgress) {
+                val posSec = (totalPlayedMs / 1000.0).coerceAtMost(durSec)
+                client.reportPlayProgress(trackId, posSec, durSec)
+            }
+            client.reportPlayDuration(trackId, totalPlayedMs, durSec, finished)
+        }
+    }
+
+    private fun submitReportTask(block: () -> Unit) {
+        if (reportExecutor.isShutdown) return
+        runCatching {
+            reportExecutor.execute {
+                runCatching { block() }
+            }
+        }
     }
 }

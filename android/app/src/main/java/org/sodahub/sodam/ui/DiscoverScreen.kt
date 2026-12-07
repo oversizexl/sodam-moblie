@@ -26,14 +26,18 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -65,6 +69,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.sodahub.sodam.PlaybackHub
 import org.sodahub.sodam.R
+import uniffi.sodam_ffi.MusicWallStats
 import uniffi.sodam_ffi.PlaylistGroup
 import uniffi.sodam_ffi.PlaylistSummary
 import uniffi.sodam_ffi.SodaClient
@@ -74,6 +79,7 @@ import uniffi.sodam_ffi.Track
 internal sealed interface DiscoverPage {
     data object Root : DiscoverPage
     data object LocalDownloads : DiscoverPage
+    data object RecentlyPlayed : DiscoverPage
     data class Tracks(
         val playlist: PlaylistSummary,
         val tracks: List<Track>,
@@ -89,14 +95,18 @@ internal class DiscoverState {
     var page by mutableStateOf<DiscoverPage>(DiscoverPage.Root)
     var recommended by mutableStateOf<List<PlaylistGroup>>(emptyList())
     var playlists by mutableStateOf<List<PlaylistSummary>>(emptyList())
+    var recentTracks by mutableStateOf<List<Track>>(emptyList())
+    var wallStats by mutableStateOf<MusicWallStats?>(null)
     var recommendedLoaded by mutableStateOf(false)
     var playlistsLoaded by mutableStateOf(false)
+    var recentLoaded by mutableStateOf(false)
     var status by mutableStateOf("")
     var busy by mutableStateOf(false)
     var recommendedBusy by mutableStateOf(false)
     var playlistsBusy by mutableStateOf(false)
+    var recentBusy by mutableStateOf(false)
 
-    val anyBusy: Boolean get() = busy || recommendedBusy || playlistsBusy
+    val anyBusy: Boolean get() = busy || recommendedBusy || playlistsBusy || recentBusy
 
     /** 进过的歌单曲目缓存：第二次进入不再请求接口。 */
     val tracksCache = mutableMapOf<String, List<Track>>()
@@ -115,6 +125,7 @@ internal fun DiscoverScreen(
     sessionReady: Boolean = true,
     bottomInset: Dp = 96.dp,
     onPlay: (queue: List<Track>, index: Int, recommendRequest: Pair<Long, String>?) -> Unit,
+    onAddTrackToPlaylist: ((Track) -> Unit)? = null,
     activeRadioId: String? = null,
     radioIsPlaying: Boolean = false,
     onPlayRadio: (RadioStation, List<RadioStation>) -> Unit = { _, _ -> },
@@ -183,6 +194,11 @@ internal fun DiscoverScreen(
         return
     }
 
+    var showCreatePlaylistDialog by remember { mutableStateOf(false) }
+    var editingPlaylist by remember { mutableStateOf<PlaylistSummary?>(null) }
+    var reorderingPlaylist by remember { mutableStateOf<DiscoverPage.Tracks?>(null) }
+    var playlistMutating by remember { mutableStateOf(false) }
+
     fun loadRecommended() {
         if (!sessionReady || state.recommendedBusy) return
         state.recommendedBusy = true
@@ -197,6 +213,170 @@ internal fun DiscoverScreen(
                 state.status = e.readable()
             } finally {
                 state.recommendedBusy = false
+            }
+        }
+    }
+
+    fun loadRecentAndStats(force: Boolean = false) {
+        if (!sessionReady || state.recentBusy) return
+        if (!force && state.recentLoaded) return
+        state.recentBusy = true
+        scope.launch {
+            try {
+                val (recent, stats) = withContext(Dispatchers.IO) {
+                    val tracks = client.recentlyPlayed(40)
+                    val wall = runCatching { client.musicWallStats() }.getOrNull()
+                    tracks to wall
+                }
+                state.recentTracks = recent
+                if (stats != null) {
+                    state.wallStats = stats
+                }
+                state.recentLoaded = true
+            } catch (e: SodaException) {
+                if (force) state.status = e.readable()
+            } finally {
+                state.recentBusy = false
+            }
+        }
+    }
+
+    fun removeRecentTrack(track: Track) {
+        if (state.recentBusy) return
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { client.deleteRecentlyPlayed(track.id) }
+                state.recentTracks = state.recentTracks.filterNot { it.id == track.id }
+                state.status = "已从最近播放中移除"
+            } catch (e: SodaException) {
+                state.status = e.readable()
+            }
+        }
+    }
+
+    fun refreshMyPlaylistsQuietly() {
+        scope.launch {
+            runCatching { withContext(Dispatchers.IO) { client.myPlaylists() } }
+                .onSuccess { list ->
+                    state.playlists = list
+                    state.playlistsLoaded = true
+                }
+        }
+    }
+
+    fun handleCreatePlaylist(name: String, isPrivate: Boolean) {
+        if (playlistMutating) return
+        playlistMutating = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    client.createPlaylist(name, isPrivate, emptyList())
+                }
+                showCreatePlaylistDialog = false
+                refreshMyPlaylistsQuietly()
+                state.status = "已创建歌单《$name》"
+            } catch (e: SodaException) {
+                state.status = e.readable()
+            } finally {
+                playlistMutating = false
+            }
+        }
+    }
+
+    fun handleEditPlaylist(target: PlaylistSummary, name: String, isPrivate: Boolean) {
+        if (playlistMutating) return
+        playlistMutating = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    client.updatePlaylistInfo(target.id, name, isPrivate)
+                }
+                val updated = target.copy(name = name, isPrivate = isPrivate)
+                state.playlists = state.playlists.map { if (it.id == target.id) updated else it }
+                val current = state.page
+                if (current is DiscoverPage.Tracks && current.playlist.id == target.id) {
+                    state.page = current.copy(playlist = updated)
+                }
+                editingPlaylist = null
+                state.status = "已更新歌单信息"
+            } catch (e: SodaException) {
+                state.status = e.readable()
+            } finally {
+                playlistMutating = false
+            }
+        }
+    }
+
+    fun handleDeletePlaylist(target: PlaylistSummary) {
+        if (playlistMutating) return
+        playlistMutating = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    client.deletePlaylist(target.id)
+                }
+                state.playlists = state.playlists.filterNot { it.id == target.id }
+                state.tracksCache.remove(target.id)
+                val current = state.page
+                if (current is DiscoverPage.Tracks && current.playlist.id == target.id) {
+                    state.page = DiscoverPage.Root
+                }
+                editingPlaylist = null
+                state.status = "已删除歌单《${target.name}》"
+            } catch (e: SodaException) {
+                state.status = e.readable()
+            } finally {
+                playlistMutating = false
+            }
+        }
+    }
+
+    fun handleRemoveTrackFromPlaylist(playlist: PlaylistSummary, track: Track) {
+        if (playlistMutating) return
+        playlistMutating = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    client.deletePlaylistTracks(playlist.id, listOf(track.id))
+                }
+                val current = state.page
+                if (current is DiscoverPage.Tracks && current.playlist.id == playlist.id) {
+                    val remaining = current.tracks.filterNot { it.id == track.id }
+                    val updatedPlaylist = current.playlist.copy(trackCount = remaining.size.toLong())
+                    state.tracksCache[playlist.id] = remaining
+                    state.page = current.copy(playlist = updatedPlaylist, tracks = remaining)
+                    state.playlists = state.playlists.map {
+                        if (it.id == playlist.id) it.copy(trackCount = remaining.size.toLong()) else it
+                    }
+                }
+                state.status = "已从《${playlist.name}》移除"
+            } catch (e: SodaException) {
+                state.status = e.readable()
+            } finally {
+                playlistMutating = false
+            }
+        }
+    }
+
+    fun handleSavePlaylistOrder(page: DiscoverPage.Tracks, orderedTracks: List<Track>) {
+        if (playlistMutating) return
+        playlistMutating = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    client.sortPlaylistTracks(page.playlist.id, orderedTracks.map { it.id })
+                }
+                state.tracksCache[page.playlist.id] = orderedTracks
+                val current = state.page
+                if (current is DiscoverPage.Tracks && current.playlist.id == page.playlist.id) {
+                    state.page = current.copy(tracks = orderedTracks)
+                }
+                reorderingPlaylist = null
+                state.status = "已保存歌单排序"
+            } catch (e: SodaException) {
+                state.status = e.readable()
+            } finally {
+                playlistMutating = false
             }
         }
     }
@@ -339,6 +519,12 @@ internal fun DiscoverScreen(
         }
     }
 
+    LaunchedEffect(sessionReady, needsLogin, state.recentLoaded) {
+        if (sessionReady && !needsLogin && !state.recentLoaded && !state.recentBusy) {
+            loadRecentAndStats(force = false)
+        }
+    }
+
     fun refreshLikedPage() {
         val page = state.page as? DiscoverPage.Tracks ?: return
         if (!page.playlist.name.contains("我喜欢的音乐")) return
@@ -383,7 +569,9 @@ internal fun DiscoverScreen(
     when (val current = state.page) {
         is DiscoverPage.Tracks -> {
             BackHandler { state.page = DiscoverPage.Root }
-            val shown = if (current.playlist.name.contains("我喜欢的音乐")) {
+            val isLikedPlaylist = current.playlist.name.contains("我喜欢的音乐")
+            val isOwnedCustom = !isLikedPlaylist && state.playlists.any { it.id == current.playlist.id }
+            val shown = if (isLikedPlaylist) {
                 current.tracks.filter { it.id in LikedTracks.likedIds }
             } else {
                 current.tracks
@@ -391,21 +579,123 @@ internal fun DiscoverScreen(
             val exactSubtitle = buildString {
                 if (current.playlist.creator.isNotBlank()) append(current.playlist.creator).append(" · ")
                 append("${shown.size} 首")
+                if (current.playlist.isPrivate) append(" · 私密")
             }
             Box(Modifier.fillMaxSize().statusBarsPadding()) {
                 SearchDetailPage(
                     detail = SearchDetail.Playlist(current.playlist),
                     tracks = shown,
-                    loading = loading,
+                    loading = loading || playlistMutating,
                     error = "",
                     currentTrackId = currentTrackId,
                     isPlaying = isPlaying,
                     subtitleOverride = exactSubtitle,
+                    headerTitle = if (isOwnedCustom) "自建歌单" else "歌单详情",
+                    headerActions = if (isOwnedCustom) {
+                        {
+                            if (shown.size > 1) {
+                                TextButton(
+                                    onClick = {
+                                        reorderingPlaylist = current.copy(tracks = shown)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                ) {
+                                    Text("排序")
+                                }
+                            }
+                            IconButton(
+                                onClick = { editingPlaylist = current.playlist },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Edit,
+                                    contentDescription = "编辑歌单",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                        }
+                    } else {
+                        {}
+                    },
+                    onAddTrackToPlaylist = onAddTrackToPlaylist,
+                    extraTrackMenuLabel = if (isOwnedCustom) "从本歌单移除" else null,
+                    onExtraTrackMenuAction = if (isOwnedCustom) {
+                        { track -> handleRemoveTrackFromPlaylist(current.playlist, track) }
+                    } else {
+                        null
+                    },
                     onBack = { state.page = DiscoverPage.Root },
                     onPlayAll = {
                         if (shown.isNotEmpty()) onPlay(shown, 0, HOME_RECOMMEND)
                     },
                     onPlay = { index -> onPlay(shown, index, HOME_RECOMMEND) },
+                    applySystemBars = false,
+                    bottomInset = bottomInset,
+                )
+                FloatingStatusPill(
+                    message = state.status,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = bottomInset + 8.dp),
+                )
+            }
+        }
+
+        DiscoverPage.RecentlyPlayed -> {
+            BackHandler { state.page = DiscoverPage.Root }
+            val recentSubtitle = buildString {
+                append("账号云端同步 · ${state.recentTracks.size} 首")
+                state.wallStats?.let { stats ->
+                    if (stats.weekSeconds > 0 || stats.totalSeconds > 0) {
+                        append("\n本周听歌 ${formatListenDuration(stats.weekSeconds)} · 累计 ${formatListenDuration(stats.totalSeconds)}")
+                    }
+                }
+            }
+            Box(Modifier.fillMaxSize().statusBarsPadding()) {
+                SearchDetailPage(
+                    detail = SearchDetail.Playlist(
+                        PlaylistSummary(
+                            id = "recently-played",
+                            name = "最近播放",
+                            creator = "云端同步",
+                            cover = state.recentTracks.firstOrNull()?.cover.orEmpty(),
+                            trackCount = state.recentTracks.size.toLong(),
+                            isPrivate = false,
+                        ),
+                    ),
+                    tracks = state.recentTracks,
+                    loading = state.recentBusy && state.recentTracks.isEmpty(),
+                    error = "",
+                    currentTrackId = currentTrackId,
+                    isPlaying = isPlaying,
+                    subtitleOverride = recentSubtitle,
+                    headerTitle = "最近播放",
+                    headerActions = {
+                        IconButton(
+                            enabled = !state.recentBusy,
+                            onClick = { loadRecentAndStats(force = true) },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Refresh,
+                                contentDescription = "刷新最近播放",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .size(19.dp)
+                                    .rotate(refreshRotation.value),
+                            )
+                        }
+                    },
+                    emptyHint = "还没有云端播放记录，去首页听一首歌吧",
+                    onAddTrackToPlaylist = onAddTrackToPlaylist,
+                    extraTrackMenuLabel = "从最近播放移除",
+                    onExtraTrackMenuAction = { track -> removeRecentTrack(track) },
+                    onBack = { state.page = DiscoverPage.Root },
+                    onPlayAll = {
+                        if (state.recentTracks.isNotEmpty()) {
+                            onPlay(state.recentTracks, 0, HOME_RECOMMEND)
+                        }
+                    },
+                    onPlay = { index -> onPlay(state.recentTracks, index, HOME_RECOMMEND) },
                     applySystemBars = false,
                     bottomInset = bottomInset,
                 )
@@ -430,6 +720,7 @@ internal fun DiscoverScreen(
                             creator = "离线曲库",
                             cover = localTracks.firstOrNull()?.cover.orEmpty(),
                             trackCount = localTracks.size.toLong(),
+                            isPrivate = false,
                         ),
                     ),
                     tracks = localTracks,
@@ -438,6 +729,7 @@ internal fun DiscoverScreen(
                     currentTrackId = currentTrackId,
                     isPlaying = isPlaying,
                     subtitleOverride = "已导出 ${localTracks.size} 首到本地",
+                    onAddTrackToPlaylist = onAddTrackToPlaylist,
                     onBack = { state.page = DiscoverPage.Root },
                     onPlayAll = {
                         if (localTracks.isNotEmpty()) onPlay(localTracks, 0, HOME_RECOMMEND)
@@ -483,6 +775,7 @@ internal fun DiscoverScreen(
                                         if (!state.anyBusy) {
                                             loadRecommended()
                                             loadPlaylists()
+                                            loadRecentAndStats(force = true)
                                             scope.launch {
                                                 LikedTracks.reload()
                                                 TrackDownloader.reconcileLocalFiles()
@@ -526,6 +819,18 @@ internal fun DiscoverScreen(
                             LocalDownloadsEntryCard(
                                 count = TrackDownloader.downloadedTracks.size,
                                 onClick = { state.page = DiscoverPage.LocalDownloads },
+                            )
+                            Spacer(Modifier.height(12.dp))
+                        }
+
+                        item(key = "recently-played-entry") {
+                            RecentlyPlayedEntryCard(
+                                count = state.recentTracks.size,
+                                wallStats = state.wallStats,
+                                onClick = {
+                                    state.page = DiscoverPage.RecentlyPlayed
+                                    loadRecentAndStats(force = false)
+                                },
                             )
                             Spacer(Modifier.height(20.dp))
                         }
@@ -576,27 +881,68 @@ internal fun DiscoverScreen(
                             }
                         }
 
-                        // 3. 我的歌单（其余自建/收藏歌单收拢进岛屿卡片）
-                        if (state.playlistsLoaded && otherPlaylists.isNotEmpty()) {
+                        // 3. 我的歌单（支持新建歌单 + 其余自建/收藏歌单收拢进岛屿卡片）
+                        if (state.playlistsLoaded || !state.playlistsBusy) {
                             item(key = "my-playlists-header") {
                                 SectionLabel(
                                     title = "我的歌单",
-                                    subtitle = "${otherPlaylists.size} 个",
+                                    subtitle = "+ 新建歌单",
+                                    onSubtitleClick = { showCreatePlaylistDialog = true },
                                 )
                             }
-                            item(key = "my-playlists-island") {
-                                IslandCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
-                                    otherPlaylists.forEachIndexed { index, playlist ->
-                                        DiscoverPlaylistTile(
-                                            playlist = playlist,
-                                            enabled = !state.busy,
-                                            onClick = { openPlaylist(playlist) },
-                                        )
-                                        if (index < otherPlaylists.lastIndex) {
-                                            HorizontalDivider(
-                                                modifier = Modifier.padding(start = 66.dp),
-                                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
+                            if (otherPlaylists.isEmpty()) {
+                                item(key = "my-playlists-empty") {
+                                    IslandCard(
+                                        contentPadding = PaddingValues(16.dp),
+                                        onClick = { showCreatePlaylistDialog = true },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(40.dp)
+                                                    .clip(RoundedCornerShape(12.dp))
+                                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Add,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                            }
+                                            Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                                                Text(
+                                                    text = "创建一个自建歌单",
+                                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                                )
+                                                Text(
+                                                    text = "支持私密设置、随时加歌、删歌与自定义排序",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                item(key = "my-playlists-island") {
+                                    IslandCard(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)) {
+                                        otherPlaylists.forEachIndexed { index, playlist ->
+                                            DiscoverPlaylistTile(
+                                                playlist = playlist,
+                                                enabled = !state.busy,
+                                                onClick = { openPlaylist(playlist) },
                                             )
+                                            if (index < otherPlaylists.lastIndex) {
+                                                HorizontalDivider(
+                                                    modifier = Modifier.padding(start = 66.dp),
+                                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f),
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -613,6 +959,33 @@ internal fun DiscoverScreen(
                 )
             }
         }
+    }
+
+    if (showCreatePlaylistDialog) {
+        CreateOrEditPlaylistDialog(
+            editingPlaylist = null,
+            busy = playlistMutating,
+            onDismiss = { showCreatePlaylistDialog = false },
+            onConfirm = { name, isPrivate -> handleCreatePlaylist(name, isPrivate) },
+        )
+    }
+    editingPlaylist?.let { target ->
+        CreateOrEditPlaylistDialog(
+            editingPlaylist = target,
+            busy = playlistMutating,
+            onDismiss = { editingPlaylist = null },
+            onConfirm = { name, isPrivate -> handleEditPlaylist(target, name, isPrivate) },
+            onDelete = { handleDeletePlaylist(target) },
+        )
+    }
+    reorderingPlaylist?.let { targetPage ->
+        ReorderPlaylistSheet(
+            playlistName = targetPage.playlist.name,
+            initialTracks = targetPage.tracks,
+            busy = playlistMutating,
+            onDismiss = { reorderingPlaylist = null },
+            onSaveOrder = { ordered -> handleSavePlaylistOrder(targetPage, ordered) },
+        )
     }
 }
 
@@ -791,6 +1164,10 @@ private fun DiscoverPlaylistTile(
             )
             val meta = buildString {
                 if (playlist.trackCount > 0) append("${playlist.trackCount} 首")
+                if (playlist.isPrivate) {
+                    if (isNotEmpty()) append(" · ")
+                    append("私密")
+                }
                 if (playlist.creator.isNotBlank()) {
                     if (isNotEmpty()) append(" · ")
                     append(playlist.creator)
@@ -822,7 +1199,49 @@ private fun LocalDownloadsEntryCard(
     count: Int,
     onClick: () -> Unit,
 ) {
-    val primary = MaterialTheme.colorScheme.primary
+    DiscoverShortcutEntryCard(
+        title = "本地已下载",
+        subtitle = if (count > 0) "已导出 $count 首可离线播放歌曲" else "下载后的歌曲将保存在这里",
+        iconRes = R.drawable.ic_download,
+        accentColor = MaterialTheme.colorScheme.primary,
+        onClick = onClick,
+    )
+}
+
+/** 「最近播放」云端历史与听歌统计入口卡片。 */
+@Composable
+private fun RecentlyPlayedEntryCard(
+    count: Int,
+    wallStats: MusicWallStats?,
+    onClick: () -> Unit,
+) {
+    val subtitle = buildString {
+        if (wallStats != null && (wallStats.weekSeconds > 0 || wallStats.totalSeconds > 0)) {
+            append("本周听歌 ${formatListenDuration(wallStats.weekSeconds)}")
+            append(" · 累计 ${formatListenDuration(wallStats.totalSeconds)}")
+        } else if (count > 0) {
+            append("已同步最近 $count 首听歌记录")
+        } else {
+            append("账号云端最近播放历史")
+        }
+    }
+    DiscoverShortcutEntryCard(
+        title = "最近播放",
+        subtitle = subtitle,
+        iconRes = R.drawable.ic_headphones,
+        accentColor = MaterialTheme.colorScheme.secondary,
+        onClick = onClick,
+    )
+}
+
+@Composable
+private fun DiscoverShortcutEntryCard(
+    title: String,
+    subtitle: String,
+    iconRes: Int,
+    accentColor: Color,
+    onClick: () -> Unit,
+) {
     IslandCard(
         cornerRadius = 20.dp,
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
@@ -836,13 +1255,13 @@ private fun LocalDownloadsEntryCard(
                 modifier = Modifier
                     .size(44.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(primary.copy(alpha = 0.16f)),
+                    .background(accentColor.copy(alpha = 0.16f)),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    painter = painterResource(R.drawable.ic_download),
+                    painter = painterResource(iconRes),
                     contentDescription = null,
-                    tint = primary,
+                    tint = accentColor,
                     modifier = Modifier.size(22.dp),
                 )
             }
@@ -852,13 +1271,15 @@ private fun LocalDownloadsEntryCard(
                     .padding(horizontal = 12.dp),
             ) {
                 Text(
-                    text = "本地已下载",
+                    text = title,
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                 )
                 Text(
-                    text = if (count > 0) "已导出 $count 首可离线播放歌曲" else "下载后的歌曲将保存在这里",
+                    text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 2.dp),
                 )
             }
@@ -870,6 +1291,16 @@ private fun LocalDownloadsEntryCard(
             )
         }
     }
+}
+
+private fun formatListenDuration(seconds: Long): String {
+    val safeSec = seconds.coerceAtLeast(0L)
+    if (safeSec < 60L) return "${safeSec} 秒"
+    val mins = safeSec / 60L
+    if (mins < 60L) return "$mins 分钟"
+    val hours = mins / 60L
+    val remMins = mins % 60L
+    return if (remMins == 0L) "$hours 小时" else "$hours 小时 $remMins 分"
 }
 
 /** 「我喜欢的音乐」图标：深墨红圆角底 + 发光实心爱心。 */
