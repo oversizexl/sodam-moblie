@@ -14,14 +14,15 @@ use std::time::Instant;
 use libresoda::model::{QRLoginStatus, Song};
 use libresoda::soda::download::song_track_id;
 use libresoda::soda::media_ref::MediaRef;
+use libresoda::soda::playlist_edit::{response_error_message, response_is_ok};
 use libresoda::soda::qr_login::QrDevice;
 use libresoda::soda::signature::{
     sign_request_with_headers, HttpSignature, SignRequest, SignResponse, SignatureProvider,
 };
-use libresoda::soda::track::build_song_from_track;
+use libresoda::soda::track::{build_song_from_track, fetch_web_track_v2};
 use libresoda::soda::types::build_image_url;
 use libresoda::soda::user_playlist::fetch_pc_me;
-use libresoda::Soda;
+use libresoda::{ApplogIdentity, PlayAction, PlayEndReason, Soda};
 use sodam_core::config::{
     BUILTIN_COMMUNITY_SIGNER_TOKEN, BUILTIN_COMMUNITY_SIGNER_URL, DEFAULT_SIGNER_TOKEN,
     DEFAULT_SIGNER_URL,
@@ -191,6 +192,7 @@ pub struct PlaylistSummary {
     pub cover: String,
     pub track_count: i64,
     pub creator: String,
+    pub is_private: bool,
 }
 
 /// 搜索结果里的音乐人。
@@ -225,6 +227,32 @@ pub struct SearchResults {
     pub playlists: Vec<PlaylistSummary>,
 }
 
+/// 搜索实时联想条目（来自官方 `/luna/pc/sug`）。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SearchSuggestion {
+    /// 联想词文本。
+    pub text: String,
+    /// 内容类型标识（常见：`track` / `artist` / `playlist` / `album` / 空串）。
+    pub content_type: String,
+    /// 关联实体 ID（若接口下发了对应实体或分组 ID）。
+    pub entity_id: String,
+}
+
+/// 官方热搜 / 推荐搜索词条目（来自 `/luna/suggest-words/default`）。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct HotSearchWord {
+    pub keyword: String,
+    pub content_type: String,
+    pub group_id: String,
+}
+
+/// 听歌墙时长统计（来自 `/luna/me/music_wall`）。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MusicWallStats {
+    pub total_seconds: i64,
+    pub week_seconds: i64,
+}
+
 /// 发现页的一组推荐歌单（按服务端的分组标题分类）。
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct PlaylistGroup {
@@ -252,11 +280,21 @@ pub struct ResolvedTrack {
     pub preview: bool,
 }
 
-/// 一行歌词（已从 LRC 解析出起始毫秒）。
-#[derive(Debug, Clone, uniffi::Record)]
+/// 逐字歌词中的单个字/词时间片。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LyricWord {
+    pub text: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+/// 一行歌词（含行起始时间、可选时长与可选逐字时间轴）。
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct LyricLine {
     pub start_ms: i64,
+    pub duration_ms: i64,
     pub text: String,
+    pub words: Vec<LyricWord>,
 }
 
 /// 签名服务条目（内置节点与自定义节点共用结构）。
@@ -609,6 +647,8 @@ pub struct SodaClient {
     discover_seen: Mutex<Vec<String>>,
     /// 音频缓存上限（字节，0 = 不限制）。
     cache_limit: Mutex<u64>,
+    /// 最近校验通过的用户 ID（applog 上报时携带）。
+    user_id: Mutex<String>,
     /// 按曲目 id 细粒度互斥，避免 `prefetch` 与 `resolve_track` 并发抢占同一个 `.part.lock` 导致首播失败。
     track_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
@@ -667,6 +707,7 @@ impl SodaClient {
             last_recommend_key: Mutex::new(None),
             discover_seen: Mutex::new(Vec::new()),
             cache_limit: Mutex::new(0),
+            user_id: Mutex::new(String::new()),
             track_locks: Arc::new(Mutex::new(HashMap::new())),
         }))
     }
@@ -718,6 +759,7 @@ impl SodaClient {
         self.soda.set_cookie(cookie);
         let me = fetch_pc_me(&self.soda)?;
         let info = me.my_info;
+        *self.user_id.lock().unwrap_or_else(|err| err.into_inner()) = info.id.clone();
         let vip =
             info.is_vip || matches!(info.vip_stage.to_ascii_lowercase().as_str(), "vip" | "svip");
         let avatar = build_image_url(&info.larger_avatar_url, "");
@@ -819,6 +861,7 @@ impl SodaClient {
                             cover: build_image_url(&playlist.url_cover, "~c5_300x300.jpg"),
                             track_count: playlist.count_tracks,
                             creator,
+                            is_private: false,
                         });
                     }
                 }
@@ -832,6 +875,24 @@ impl SodaClient {
             albums,
             playlists,
         })
+    }
+
+    /// 实时搜索联想：调用官方 `/luna/pc/sug` 返回关键词补全与实体类型建议。
+    pub fn search_suggest(&self, keyword: String) -> Result<Vec<SearchSuggestion>, SodaError> {
+        let trimmed = keyword.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let value = self.soda.suggest(trimmed)?;
+        check_api_status_code(&value)?;
+        Ok(parse_search_suggestions(&value))
+    }
+
+    /// 官方热搜 / 推荐搜索词：调用 `/luna/suggest-words/default`。
+    pub fn hot_search_words(&self) -> Result<Vec<HotSearchWord>, SodaError> {
+        let value = self.soda.suggest_words("default")?;
+        check_api_status_code(&value)?;
+        Ok(parse_hot_search_words(&value))
     }
 
     /// 发现页推荐歌单：优先用官方发现流的歌单分组（按服务端标题分类），
@@ -922,6 +983,7 @@ impl SodaClient {
                     cover: playlist.cover,
                     track_count: playlist.track_count,
                     creator: playlist.creator,
+                    is_private: false,
                 })
                 .collect();
             if !playlists.is_empty() {
@@ -997,12 +1059,16 @@ impl SodaClient {
         Ok(page
             .playlists
             .into_iter()
-            .map(|playlist| PlaylistSummary {
-                id: playlist.id,
-                name: playlist.name,
-                cover: playlist.cover,
-                track_count: playlist.track_count,
-                creator: playlist.creator,
+            .map(|playlist| {
+                let is_private = playlist.extra_get("is_private") == Some("true");
+                PlaylistSummary {
+                    id: playlist.id,
+                    name: playlist.name,
+                    cover: playlist.cover,
+                    track_count: playlist.track_count,
+                    creator: playlist.creator,
+                    is_private,
+                }
             })
             .collect())
     }
@@ -1011,6 +1077,167 @@ impl SodaClient {
     pub fn playlist_tracks(&self, playlist_id: String) -> Result<Vec<Track>, SodaError> {
         let songs = self.soda.get_playlist_songs(&playlist_id)?;
         Ok(self.remember(songs))
+    }
+
+    /// 新建歌单，可选同时添加首批歌曲；返回新歌单 ID。
+    pub fn create_playlist(
+        &self,
+        name: String,
+        is_private: bool,
+        track_ids: Vec<String>,
+    ) -> Result<String, SodaError> {
+        let media = self.media_refs_for_track_ids(&track_ids);
+        let id = if media.is_empty() {
+            self.soda.create_playlist(&name, is_private, &[])?
+        } else {
+            self.soda
+                .create_playlist_with_media(&name, is_private, &media)?
+        };
+        Ok(id)
+    }
+
+    /// 修改歌单名称与隐私设置（成功回包不含 `status_code`，走 `response_is_ok` 校验）。
+    pub fn update_playlist_info(
+        &self,
+        playlist_id: String,
+        name: String,
+        is_private: bool,
+    ) -> Result<(), SodaError> {
+        let resp = self.soda.update_playlist_info(
+            &playlist_id,
+            Some(&name),
+            None,
+            Some(is_private),
+            None,
+        )?;
+        ensure_playlist_write_ok(&resp)
+    }
+
+    /// 删除指定歌单。
+    pub fn delete_playlist(&self, playlist_id: String) -> Result<(), SodaError> {
+        let resp = self.soda.delete_playlists(&[playlist_id])?;
+        ensure_playlist_write_ok(&resp)
+    }
+
+    /// 向歌单追加歌曲。
+    pub fn append_playlist_tracks(
+        &self,
+        playlist_id: String,
+        track_ids: Vec<String>,
+    ) -> Result<(), SodaError> {
+        let media = self.media_refs_for_track_ids(&track_ids);
+        let resp = self.soda.append_playlist_media(&playlist_id, &media)?;
+        ensure_playlist_write_ok(&resp)
+    }
+
+    /// 从歌单移除歌曲。
+    pub fn delete_playlist_tracks(
+        &self,
+        playlist_id: String,
+        track_ids: Vec<String>,
+    ) -> Result<(), SodaError> {
+        let media = self.media_refs_for_track_ids(&track_ids);
+        let resp = self.soda.delete_playlist_media(&playlist_id, &media)?;
+        ensure_playlist_write_ok(&resp)
+    }
+
+    /// 调整歌单内歌曲顺序（传入期望顺序的完整 track_id 列表）。
+    pub fn sort_playlist_tracks(
+        &self,
+        playlist_id: String,
+        track_ids: Vec<String>,
+    ) -> Result<(), SodaError> {
+        let media = self.media_refs_for_track_ids(&track_ids);
+        let resp = self.soda.sort_playlist_media(&playlist_id, &media)?;
+        ensure_playlist_write_ok(&resp)
+    }
+
+    /// 读取账号云端最近播放曲目。
+    pub fn recently_played(&self, count: i64) -> Result<Vec<Track>, SodaError> {
+        let value = self.soda.recently_played_media("", count, "track", "")?;
+        check_api_status_code(&value)?;
+        let songs = parse_recently_played_songs(&value);
+        Ok(self.remember(songs))
+    }
+
+    /// 从云端最近播放中移除指定曲目。
+    pub fn delete_recently_played(&self, track_id: String) -> Result<(), SodaError> {
+        let media = self.media_ref_for_track_id(&track_id);
+        let resp = self.soda.delete_recently_played_media(&[media])?;
+        ensure_playlist_write_ok(&resp)
+    }
+
+    /// 读取听歌墙统计（总听歌时长与本周听歌时长，单位：秒）。
+    pub fn music_wall_stats(&self) -> Result<MusicWallStats, SodaError> {
+        let value = self.soda.my_music_wall("", "")?;
+        check_api_status_code(&value)?;
+        Ok(parse_music_wall_stats(&value))
+    }
+
+    /// 上报开播并同步记录至云端最近播放（未登录时静默跳过，埋点异常不打断播放）。
+    pub fn report_play_start(&self, track_id: String) -> Result<(), SodaError> {
+        if !self.has_cookie() || track_id.trim().is_empty() {
+            return Ok(());
+        }
+        let media = self.media_ref_for_track_id(&track_id);
+        let identity = self.applog_identity();
+        let _ = self.soda.report_play_start(&identity, &media);
+        let _ = self
+            .soda
+            .report_play_action(&PlayAction::track(media.id.clone()));
+        let _ = self.soda.append_recently_played_media(&[media]);
+        Ok(())
+    }
+
+    /// 上报首段播放进度（applog 埋点）。
+    pub fn report_play_progress(
+        &self,
+        track_id: String,
+        position_sec: f64,
+        duration_sec: f64,
+    ) -> Result<(), SodaError> {
+        if !self.has_cookie() || track_id.trim().is_empty() || duration_sec <= 0.0 {
+            return Ok(());
+        }
+        let media = self.media_ref_for_track_id(&track_id);
+        let _ = self.soda.report_play_progress(
+            &self.applog_identity(),
+            &media,
+            position_sec.max(0.0),
+            duration_sec,
+            true,
+        );
+        Ok(())
+    }
+
+    /// 上报单曲有效播放时长（暂停 / 切歌 / 播完时调用）。
+    pub fn report_play_duration(
+        &self,
+        track_id: String,
+        played_ms: i64,
+        duration_sec: f64,
+        finished: bool,
+    ) -> Result<(), SodaError> {
+        if !self.has_cookie() || track_id.trim().is_empty() || played_ms <= 0 {
+            return Ok(());
+        }
+        let media = self.media_ref_for_track_id(&track_id);
+        let reason = if finished {
+            PlayEndReason::Finished
+        } else {
+            PlayEndReason::Next
+        };
+        let _ = self.soda.report_play_duration(
+            &self.applog_identity(),
+            &media,
+            played_ms,
+            duration_sec.max(0.0),
+            reason,
+            played_ms,
+            0,
+            true,
+        );
+        Ok(())
     }
 
     /// 专辑内的曲目。
@@ -1280,25 +1507,27 @@ impl SodaClient {
         Ok(())
     }
 
-    /// 取歌词（已解析成带起始时间的行）。
+    /// 取歌词（优先保留汽水原始逐字时间轴；普通 LRC 则逐行兜底）。
     ///
     /// 冷启动优先播放的缓存曲目不在内存曲目表里；歌词接口只按 `track_id` 取词，
-    /// 缺表时用 track_id 构造最小 `Song` 兜底，避免“曲目不在本地列表里”看不到歌词。
+    /// 缺表时直接使用传入 `track_id` 兜底，避免“曲目不在本地列表里”看不到歌词。
     pub fn lyrics(&self, track_id: String) -> Result<Vec<LyricLine>, SodaError> {
-        let song = {
+        let real_track_id = {
             let table = self.songs.lock().unwrap_or_else(|err| err.into_inner());
-            table.get(&track_id).cloned()
+            table
+                .get(&track_id)
+                .and_then(|song| {
+                    song.extra_get("track_id")
+                        .filter(|v| !v.trim().is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or(track_id)
+        };
+        let response = fetch_web_track_v2(&self.soda, &real_track_id)?;
+        if response.lyric.content.trim().is_empty() {
+            return Ok(Vec::new());
         }
-        .unwrap_or_else(|| {
-            let mut song = Song {
-                id: track_id.clone(),
-                ..Default::default()
-            };
-            song.extra.insert("track_id".to_string(), track_id);
-            song
-        });
-        let raw = self.soda.get_lyrics(&song)?;
-        Ok(parse_lrc(&raw))
+        Ok(parse_soda_rich_lyrics(&response.lyric.content))
     }
 
     /// 设置音频缓存上限（字节，0 = 不限制），设置后立即按需淘汰较旧的文件。
@@ -1333,6 +1562,10 @@ impl SodaClient {
     /// 清空内存里的登录态。调用方负责删除自己保存的 Cookie 文件。
     pub fn logout(&self) {
         self.soda.set_cookie("");
+        self.user_id
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear();
         *self
             .scenes_cache
             .lock()
@@ -1399,6 +1632,138 @@ impl SodaClient {
             })
             .collect()
     }
+
+    fn has_cookie(&self) -> bool {
+        !self.soda.cookie().trim().is_empty()
+    }
+
+    fn media_ref_for_track_id(&self, track_id: &str) -> MediaRef {
+        let trimmed = track_id.trim();
+        let table = self.songs.lock().unwrap_or_else(|err| err.into_inner());
+        let id = table
+            .get(trimmed)
+            .map(|song| song.id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| trimmed.to_string());
+        MediaRef::track(id)
+    }
+
+    fn media_refs_for_track_ids(&self, track_ids: &[String]) -> Vec<MediaRef> {
+        track_ids
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| self.media_ref_for_track_id(id))
+            .collect()
+    }
+
+    fn applog_identity(&self) -> ApplogIdentity {
+        let mut identity = ApplogIdentity::from_soda(&self.soda);
+        if identity.device_id.is_empty() {
+            if let Some(qr) = self.soda.qr_device() {
+                identity.device_id = qr.device_id;
+            }
+        }
+        identity.user_id = self
+            .user_id
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        identity
+    }
+}
+
+/// 优先解析汽水 `[起始ms,时长ms]<字偏移,字时长,...>字` 逐字格式；未命中则自动回退标准 LRC。
+fn parse_soda_rich_lyrics(raw: &str) -> Vec<LyricLine> {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((start_ms, duration_ms, content)) = parse_soda_line_header(trimmed) else {
+            continue;
+        };
+        let (text, words) = parse_soda_line_words(content, start_ms);
+        if text.trim().is_empty() {
+            continue;
+        }
+        lines.push(LyricLine {
+            start_ms,
+            duration_ms: duration_ms.max(0),
+            text,
+            words,
+        });
+    }
+    if !lines.is_empty() {
+        lines.sort_by_key(|line| line.start_ms);
+        return lines;
+    }
+    parse_lrc(raw)
+}
+
+fn parse_soda_line_header(line: &str) -> Option<(i64, i64, &str)> {
+    let rest = line.strip_prefix('[')?;
+    let (start_str, after_start) = rest.split_once(',')?;
+    let (dur_str, content) = after_start.split_once(']')?;
+    let start_ms: i64 = start_str.trim().parse().ok()?;
+    let duration_ms: i64 = dur_str.trim().parse().ok()?;
+    Some((start_ms, duration_ms, content))
+}
+
+fn parse_word_timing_tag(tag: &str) -> Option<(i64, i64)> {
+    let mut parts = tag.split(',');
+    let offset_ms: i64 = parts.next()?.trim().parse().ok()?;
+    let dur_ms: i64 = parts.next()?.trim().parse().ok()?;
+    Some((offset_ms, dur_ms))
+}
+
+fn parse_soda_line_words(content: &str, line_start_ms: i64) -> (String, Vec<LyricWord>) {
+    let mut text = String::with_capacity(content.len());
+    let mut words = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < content.len() {
+        let Some(open_rel) = content[pos..].find('<') else {
+            text.push_str(&content[pos..]);
+            break;
+        };
+        let open_idx = pos + open_rel;
+        if open_idx > pos {
+            text.push_str(&content[pos..open_idx]);
+        }
+        let Some(close_rel) = content[open_idx + 1..].find('>') else {
+            text.push_str(&content[open_idx..]);
+            break;
+        };
+        let close_idx = open_idx + 1 + close_rel;
+        let tag = &content[open_idx + 1..close_idx];
+        let after_tag = close_idx + 1;
+
+        if let Some((offset_ms, dur_ms)) = parse_word_timing_tag(tag) {
+            let next_open = content[after_tag..]
+                .find('<')
+                .map(|rel| after_tag + rel)
+                .unwrap_or(content.len());
+            let token = &content[after_tag..next_open];
+            if !token.is_empty() {
+                let start_ms = line_start_ms + offset_ms.max(0);
+                let end_ms = start_ms + dur_ms.max(0);
+                text.push_str(token);
+                words.push(LyricWord {
+                    text: token.to_string(),
+                    start_ms,
+                    end_ms,
+                });
+            }
+            pos = next_open;
+        } else {
+            pos = after_tag;
+        }
+    }
+
+    (text, words)
 }
 
 /// 解析 LRC。支持一行多个时间标签；没有时间标签时按纯文本逐行返回。
@@ -1425,7 +1790,9 @@ fn parse_lrc(raw: &str) -> Vec<LyricLine> {
         for start_ms in stamps {
             lines.push(LyricLine {
                 start_ms,
+                duration_ms: 0,
                 text: text.to_string(),
+                words: Vec::new(),
             });
         }
     }
@@ -1436,7 +1803,9 @@ fn parse_lrc(raw: &str) -> Vec<LyricLine> {
             .filter(|line| !line.is_empty())
             .map(|line| LyricLine {
                 start_ms: 0,
+                duration_ms: 0,
                 text: line.to_string(),
+                words: Vec::new(),
             })
             .collect();
     }
@@ -1608,6 +1977,188 @@ fn find_cached_track(
     best.map(|(_, resolved)| resolved)
 }
 
+/// 解析 `/luna/pc/sug` 返回的实时联想词列表并按（文本，类型）去重。
+fn parse_search_suggestions(value: &serde_json::Value) -> Vec<SearchSuggestion> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let Some(sugs) = value.get("sugs").and_then(serde_json::Value::as_array) else {
+        return out;
+    };
+    for item in sugs {
+        let text = item
+            .get("suggestion")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            continue;
+        }
+        let content_type = item
+            .get("content_type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let entity_id = item
+            .get("entity")
+            .and_then(|entity| {
+                entity
+                    .get(content_type.as_str())
+                    .or_else(|| entity.get("track"))
+                    .or_else(|| entity.get("artist"))
+                    .or_else(|| entity.get("playlist"))
+                    .or_else(|| entity.get("album"))
+            })
+            .and_then(|inner| inner.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| item.get("group_id").and_then(serde_json::Value::as_str))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if seen.insert((text.clone(), content_type.clone())) {
+            out.push(SearchSuggestion {
+                text,
+                content_type,
+                entity_id,
+            });
+        }
+    }
+    out
+}
+
+fn check_api_status_code(value: &serde_json::Value) -> Result<(), SodaError> {
+    let Some(code) = value.get("status_code").and_then(serde_json::Value::as_i64) else {
+        return Ok(());
+    };
+    if code == 0 {
+        return Ok(());
+    }
+    let msg = value
+        .pointer("/status_info/status_msg")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown error");
+    Err(libresoda::SodaError::api(code, msg).into())
+}
+
+fn ensure_playlist_write_ok(value: &serde_json::Value) -> Result<(), SodaError> {
+    if response_is_ok(value) {
+        return Ok(());
+    }
+    let code = value
+        .get("status_code")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(-1);
+    let msg = response_error_message(value);
+    if code == 1_000_014 || msg.to_ascii_uppercase().contains("HIT_SENSITIVE_WORD") {
+        return Err(SodaError::Internal {
+            reason: "歌单名称包含敏感词，请更换名称后再试".to_string(),
+        });
+    }
+    Err(libresoda::SodaError::api(code, msg).into())
+}
+
+fn parse_hot_search_words(value: &serde_json::Value) -> Vec<HotSearchWord> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let Some(list) = value
+        .get("suggest_words")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return out;
+    };
+    for item in list {
+        let keyword = item
+            .get("keyword")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if keyword.is_empty() || !seen.insert(keyword.to_lowercase()) {
+            continue;
+        }
+        let content_type = item
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let group_id = item
+            .get("group_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        out.push(HotSearchWord {
+            keyword,
+            content_type,
+            group_id,
+        });
+    }
+    out
+}
+
+fn song_from_any_recent_item(item: &serde_json::Value) -> Option<Song> {
+    let candidate = item
+        .pointer("/entity/track")
+        .or_else(|| item.pointer("/entity/track_wrapper/track"))
+        .or_else(|| item.pointer("/resources/0/entity/track"))
+        .or_else(|| item.get("track"))
+        .unwrap_or(item);
+    if let Ok(track) = serde_json::from_value::<libresoda::soda::types::Track>(candidate.clone()) {
+        if !track.id.trim().is_empty() {
+            return Some(build_song_from_track(&track));
+        }
+    }
+    song_from_track_json(candidate)
+}
+
+fn parse_recently_played_songs(value: &serde_json::Value) -> Vec<Song> {
+    let list = value
+        .get("media_resources")
+        .or_else(|| value.get("items"))
+        .or_else(|| value.get("records"))
+        .or_else(|| value.get("tracks"))
+        .or_else(|| value.pointer("/data/media_resources"))
+        .or_else(|| value.pointer("/data/items"))
+        .and_then(serde_json::Value::as_array);
+    let Some(items) = list else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let Some(song) = song_from_any_recent_item(item) else {
+            continue;
+        };
+        if seen.insert(song_track_id(&song)) {
+            out.push(song);
+        }
+    }
+    out
+}
+
+fn parse_music_wall_stats(value: &serde_json::Value) -> MusicWallStats {
+    let block = value
+        .get("listen_duration")
+        .or_else(|| value.get("user_listen_duration"))
+        .or_else(|| value.pointer("/data/listen_duration"));
+    let total_seconds = block
+        .and_then(|obj| obj.get("total_duration"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let week_seconds = block
+        .and_then(|obj| obj.get("week_duration"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    MusicWallStats {
+        total_seconds,
+        week_seconds,
+    }
+}
+
 /// 发现流/推荐接口里的歌单 JSON → UI 记录。
 fn playlist_summary_from_value(playlist: &serde_json::Value) -> Option<PlaylistSummary> {
     let id = playlist
@@ -1642,6 +2193,7 @@ fn playlist_summary_from_value(playlist: &serde_json::Value) -> Option<PlaylistS
         cover,
         track_count,
         creator: String::new(),
+        is_private: false,
     })
 }
 
@@ -1837,5 +2389,142 @@ mod tests {
             .starts_with("https://api.qishui.com/luna/pc/track_v2"));
         assert!(req.headers.contains_key("User-Agent"));
         assert!(req.headers.contains_key("Content-Type"));
+    }
+
+    #[test]
+    fn parse_search_suggestions_extracts_types_ids_and_dedups() {
+        let payload = serde_json::json!({
+            "sugs": [
+                {
+                    "suggestion": "周杰伦",
+                    "content_type": "artist",
+                    "entity": { "artist": { "id": "artist-1" } },
+                    "group_id": "g-1"
+                },
+                {
+                    "suggestion": "周杰伦",
+                    "content_type": "artist",
+                    "entity": { "artist": { "id": "artist-dup" } }
+                },
+                {
+                    "suggestion": "七里香(原版)",
+                    "content_type": "TRACK",
+                    "entity": { "track": { "id": "track-2" } }
+                },
+                {
+                    "suggestion": "经典老歌精选",
+                    "content_type": "playlist",
+                    "group_id": "group-3"
+                },
+                {
+                    "suggestion": "   ",
+                    "content_type": "track"
+                }
+            ]
+        });
+
+        let list = parse_search_suggestions(&payload);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].text, "周杰伦");
+        assert_eq!(list[0].content_type, "artist");
+        assert_eq!(list[0].entity_id, "artist-1");
+        assert_eq!(list[1].text, "七里香(原版)");
+        assert_eq!(list[1].content_type, "track");
+        assert_eq!(list[1].entity_id, "track-2");
+        assert_eq!(list[2].text, "经典老歌精选");
+        assert_eq!(list[2].content_type, "playlist");
+        assert_eq!(list[2].entity_id, "group-3");
+    }
+
+    #[test]
+    fn parse_soda_rich_lyrics_preserves_words_and_falls_back_to_lrc() {
+        let rich = "[3150,5330]<0,410,0>隐<1160,410,0>去<1570,400,0>了\n[9670,4130]<0,390,0>如<390,380,0>霜";
+        let lines = parse_soda_rich_lyrics(rich);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].start_ms, 3150);
+        assert_eq!(lines[0].duration_ms, 5330);
+        assert_eq!(lines[0].text, "隐去了");
+        assert_eq!(lines[0].words.len(), 3);
+        assert_eq!(
+            lines[0].words[0],
+            LyricWord {
+                text: "隐".to_string(),
+                start_ms: 3150,
+                end_ms: 3560,
+            }
+        );
+        assert_eq!(
+            lines[0].words[1],
+            LyricWord {
+                text: "去".to_string(),
+                start_ms: 4310,
+                end_ms: 4720,
+            }
+        );
+
+        let lrc = "[00:12.34]普通歌词一行\n[00:20.00]第二行";
+        let fallback = parse_soda_rich_lyrics(lrc);
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback[0].start_ms, 12_340);
+        assert_eq!(fallback[0].text, "普通歌词一行");
+        assert!(fallback[0].words.is_empty());
+    }
+
+    #[test]
+    fn parse_hot_search_words_extracts_and_dedups() {
+        let payload = serde_json::json!({
+            "suggest_words": [
+                { "keyword": "盛夏的果实", "group_id": "g1", "type": "track" },
+                { "keyword": "盛夏的果实", "group_id": "g2", "type": "track" },
+                { "keyword": "  ", "group_id": "g3", "type": "track" },
+                { "keyword": "周杰伦", "group_id": "g4", "type": "artist" }
+            ]
+        });
+        let words = parse_hot_search_words(&payload);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].keyword, "盛夏的果实");
+        assert_eq!(words[0].content_type, "track");
+        assert_eq!(words[1].keyword, "周杰伦");
+        assert_eq!(words[1].content_type, "artist");
+    }
+
+    #[test]
+    fn parse_recently_played_and_music_wall_handle_expected_shapes() {
+        let recent = serde_json::json!({
+            "media_resources": [
+                {
+                    "entity": {
+                        "track": {
+                            "id": "t1",
+                            "name": "晴天",
+                            "duration": 269000,
+                            "artists": [{ "name": "周杰伦" }],
+                            "album": { "id": "a1", "name": "叶惠美" }
+                        }
+                    }
+                },
+                {
+                    "track": {
+                        "id": "t1",
+                        "name": "晴天",
+                        "duration": 269000
+                    }
+                }
+            ]
+        });
+        let songs = parse_recently_played_songs(&recent);
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].id, "t1");
+        assert_eq!(songs[0].name, "晴天");
+
+        let wall = serde_json::json!({
+            "listen_duration": {
+                "total_duration": 18240,
+                "week_duration": 3600
+            }
+        });
+        let stats = parse_music_wall_stats(&wall);
+        assert_eq!(stats.total_seconds, 18240);
+        assert_eq!(stats.week_seconds, 3600);
     }
 }
