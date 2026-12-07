@@ -7,36 +7,41 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import uniffi.sodam_ffi.LyricLine
 import uniffi.sodam_ffi.SodaClient
 import uniffi.sodam_ffi.SodaException
+import java.util.concurrent.ConcurrentHashMap
 
 internal data class CachedLyricsEntry(
     val lines: List<LyricLine>,
     val fromBilibili: Boolean = false,
 )
 
-/** 歌词随曲目缓存 + 单曲歌词时间偏移管理 + B站 CC/AI 字幕兜底。 */
+/** 歌词随曲目缓存 + 单曲歌词时间偏移管理 + 按曲目并发去重 + B站字幕兜底。 */
 internal object LyricsCache {
-    private const val CAPACITY = 24
+    private const val CAPACITY = 32
+    private const val LYRIC_FETCH_TIMEOUT_MS = 12_000L
+
     private val entries = object : LinkedHashMap<String, CachedLyricsEntry>(CAPACITY, 0.75f, true) {
         override fun removeEldestEntry(
             eldest: MutableMap.MutableEntry<String, CachedLyricsEntry>?,
         ): Boolean = size > CAPACITY
     }
 
-    /** 串行化拉取：邻居预取和页面组合撞上同一首时只请求一次。 */
-    private val requests = Mutex()
+    /** 按请求 key 并发去重（single-flight），避免慢请求或邻居预取阻塞正在播放的曲目。 */
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<CachedLyricsEntry>>()
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
@@ -87,6 +92,7 @@ internal object LyricsCache {
     /**
      * 优先命中缓存或汽水原曲逐句歌词；
      * 若原曲无歌词且当前正在播放 Bilibili 兜底音源，则兜底抓取 B站 CC/AI 字幕。
+     * 不同曲目之间完全并发，同曲目并发请求共享同一个底层任务。
      */
     suspend fun ensure(
         client: SodaClient,
@@ -97,50 +103,97 @@ internal object LyricsCache {
         if (existing != null && (existing.lines.isNotEmpty() || bilibiliCandidate == null)) {
             return existing
         }
-        return requests.withLock {
-            val recheck = getEntry(trackId)
-            if (recheck != null && (recheck.lines.isNotEmpty() || bilibiliCandidate == null)) {
-                return@withLock recheck
-            }
-
-            var sodaErr: SodaException? = null
-            val sodaLines = if (recheck != null) {
-                recheck.lines
+        val reqKey = "$trackId#${bilibiliCandidate?.bvid.orEmpty()}"
+        var created: CompletableDeferred<CachedLyricsEntry>? = null
+        val deferred = inFlight[reqKey] ?: run {
+            val fresh = CompletableDeferred<CachedLyricsEntry>()
+            val prev = inFlight.putIfAbsent(reqKey, fresh)
+            if (prev == null) {
+                created = fresh
+                fresh
             } else {
+                prev
+            }
+        }
+        val ownerTask = created
+        if (ownerTask != null) {
+            ioScope.launch {
                 try {
-                    withContext(Dispatchers.IO) { client.lyrics(trackId) }
-                } catch (e: SodaException) {
-                    sodaErr = e
-                    emptyList()
+                    val result = fetchLyricsInternal(client, trackId, bilibiliCandidate)
+                    ownerTask.complete(result)
+                } catch (t: Throwable) {
+                    ownerTask.completeExceptionally(t)
+                } finally {
+                    inFlight.remove(reqKey, ownerTask)
                 }
             }
+        }
+        return deferred.await()
+    }
 
-            if (sodaLines.isNotEmpty()) {
-                return@withLock CachedLyricsEntry(sodaLines, fromBilibili = false).also {
-                    synchronized(entries) { entries[trackId] = it }
-                }
+    private suspend fun fetchLyricsInternal(
+        client: SodaClient,
+        trackId: String,
+        bilibiliCandidate: BilibiliCandidate?,
+    ): CachedLyricsEntry {
+        val recheck = getEntry(trackId)
+        if (recheck != null && (recheck.lines.isNotEmpty() || bilibiliCandidate == null)) {
+            return recheck
+        }
+
+        var sodaErr: SodaException? = null
+        val sodaLines = if (recheck != null) {
+            recheck.lines
+        } else {
+            try {
+                withContext(Dispatchers.IO) { client.lyrics(trackId) }
+            } catch (e: SodaException) {
+                sodaErr = e
+                emptyList()
             }
+        }
 
-            if (bilibiliCandidate != null) {
-                val biliLines = withContext(Dispatchers.IO) {
+        if (sodaLines.isNotEmpty()) {
+            return CachedLyricsEntry(sodaLines, fromBilibili = false).also {
+                synchronized(entries) { entries[trackId] = it }
+            }
+        }
+
+        if (bilibiliCandidate != null) {
+            val biliLines = runCatching {
+                withContext(Dispatchers.IO) {
                     BilibiliAudioRepository.fetchLyricsBlocking(
                         bvid = bilibiliCandidate.bvid,
                         cid = bilibiliCandidate.cid,
                     )
                 }
-                if (biliLines.isNotEmpty()) {
-                    return@withLock CachedLyricsEntry(biliLines, fromBilibili = true).also {
-                        synchronized(entries) { entries[trackId] = it }
-                    }
+            }.getOrDefault(emptyList())
+            if (biliLines.isNotEmpty()) {
+                return CachedLyricsEntry(biliLines, fromBilibili = true).also {
+                    synchronized(entries) { entries[trackId] = it }
                 }
             }
+        }
 
-            if (sodaErr != null) {
-                throw sodaErr
-            }
-            CachedLyricsEntry(emptyList(), fromBilibili = false).also {
-                synchronized(entries) { entries[trackId] = it }
-            }
+        if (sodaErr != null) {
+            throw sodaErr
+        }
+        return CachedLyricsEntry(emptyList(), fromBilibili = false).also {
+            synchronized(entries) { entries[trackId] = it }
+        }
+    }
+
+    /** 后台抢跑预热当前或即将播放的曲目歌词（不阻塞任何线程与调用方）。 */
+    fun warmup(
+        client: SodaClient,
+        trackId: String,
+        bilibiliCandidate: BilibiliCandidate? = null,
+    ) {
+        if (trackId.isBlank()) return
+        val existing = getEntry(trackId)
+        if (existing != null && (existing.lines.isNotEmpty() || bilibiliCandidate == null)) return
+        ioScope.launch {
+            runCatching { ensure(client, trackId, bilibiliCandidate) }
         }
     }
 
@@ -149,6 +202,8 @@ internal object LyricsCache {
         if (getEntry(trackId) != null) return
         runCatching { ensure(client, trackId, null) }
     }
+
+    internal const val FETCH_TIMEOUT_MS = LYRIC_FETCH_TIMEOUT_MS
 }
 
 internal data class LyricsState(
@@ -189,12 +244,23 @@ internal fun rememberLyrics(
             state = LyricsState(cached.lines, false, "", cached.fromBilibili)
             return@LaunchedEffect
         }
-        state = LyricsState(emptyList(), true, "", false)
+        // 已有汽水原曲歌词时，即使 B站匹配变化也保持展示且不切回 loading 转圈
+        if (state.lines.isEmpty()) {
+            state = LyricsState(emptyList(), true, "", false)
+        }
         try {
-            val fetched = LyricsCache.ensure(client, trackId, bilibiliCandidate)
+            val fetched = withTimeout(LyricsCache.FETCH_TIMEOUT_MS) {
+                LyricsCache.ensure(client, trackId, bilibiliCandidate)
+            }
             state = LyricsState(fetched.lines, false, "", fetched.fromBilibili)
+        } catch (_: TimeoutCancellationException) {
+            state = LyricsState(emptyList(), false, "", false)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: SodaException) {
             state = LyricsState(emptyList(), false, e.readable(), false)
+        } catch (_: Exception) {
+            state = LyricsState(emptyList(), false, "", false)
         }
     }
     return state

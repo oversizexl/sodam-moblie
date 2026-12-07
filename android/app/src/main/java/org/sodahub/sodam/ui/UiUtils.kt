@@ -713,6 +713,10 @@ internal fun readBilibiliFallbackEnabled(path: String): Boolean = readFlagFile(p
 
 internal fun writeBilibiliFallbackEnabled(path: String, enabled: Boolean) = writeFlagFile(path, enabled)
 
+internal fun readKaraokeLyricsEnabled(path: String): Boolean = readFlagFile(path, default = true)
+
+internal fun writeKaraokeLyricsEnabled(path: String, enabled: Boolean) = writeFlagFile(path, enabled)
+
 internal fun readBilibiliCookie(path: String): String =
     runCatching { File(path).takeIf { it.isFile }?.readText()?.trim().orEmpty() }.getOrDefault("")
 

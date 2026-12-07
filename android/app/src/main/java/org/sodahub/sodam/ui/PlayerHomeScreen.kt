@@ -4,6 +4,7 @@ import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -75,27 +76,39 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -118,10 +131,12 @@ import coil.request.ImageRequest
 import coil.request.SuccessResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.sodahub.sodam.PlaybackMode
 import org.sodahub.sodam.R
+import uniffi.sodam_ffi.LyricLine
 import uniffi.sodam_ffi.Scene
 import uniffi.sodam_ffi.SodaClient
 import uniffi.sodam_ffi.Track
@@ -160,6 +175,7 @@ internal fun PlayerHomeScreen(
     backdropAlpha: Float = DEFAULT_BACKDROP_ALPHA,
     hapticLevel: HapticLevel = HapticLevel.Light,
     playButtonStyle: PlayButtonStyle = DEFAULT_PLAY_BUTTON_STYLE,
+    karaokeLyricsEnabled: Boolean = true,
     bottomInset: Dp = 0.dp,
     onLoadScenes: () -> Unit,
     onSelectScene: (Scene) -> Unit,
@@ -168,6 +184,8 @@ internal fun PlayerHomeScreen(
     onSeek: (Long) -> Unit,
     onSelectIndex: (Int) -> Unit,
     onSelectMode: (PlaybackMode) -> Unit,
+    onKaraokeLyricsChange: (Boolean) -> Unit = {},
+    onAddTrackToPlaylist: ((Track) -> Unit)? = null,
     onLoadMore: () -> Unit,
     onRefresh: () -> Unit,
     onOpenAlbumForTrack: (Track) -> Unit = {},
@@ -307,8 +325,12 @@ internal fun PlayerHomeScreen(
         )
         for (track in neighbors) {
             if (track.cover.isNotBlank()) {
+                // 预热氛围/取色用 240.webp 与主封面用 960.webp，保证切歌时零网络等待秒出
                 context.imageLoader.enqueue(
-                    ImageRequest.Builder(context).data(track.cover).build(),
+                    ImageRequest.Builder(context).data(track.cover).size(240).build(),
+                )
+                context.imageLoader.enqueue(
+                    ImageRequest.Builder(context).data(track.cover).size(960).build(),
                 )
             }
         }
@@ -573,10 +595,12 @@ internal fun PlayerHomeScreen(
                                             SongInfoPage(
                                                 track = track,
                                                 isCurrent = isCurrent,
+                                                isPlaying = isPlaying,
                                                 quality = qualities[track.id].orEmpty(),
                                                 preview = isCurrent && preview,
                                                 bilibiliCandidate = biliMatch,
                                                 lyricOffsetMs = trackLyricOffsetMs,
+                                                karaokeEnabled = karaokeLyricsEnabled,
                                                 lyrics = lyrics,
                                                 positionMs = activePosition,
                                                 onSeek = onSeek,
@@ -590,6 +614,8 @@ internal fun PlayerHomeScreen(
                                         } else {
                                             FullLyricsPane(
                                                 lyrics = lyrics,
+                                                isPlaying = isCurrent && isPlaying,
+                                                karaokeEnabled = karaokeLyricsEnabled,
                                                 lyricOffsetMs = trackLyricOffsetMs,
                                                 positionMs = activePosition,
                                                 clickable = isCurrent,
@@ -732,6 +758,32 @@ internal fun PlayerHomeScreen(
                     )
 
                     val moreTrack = queue.getOrNull(currentIndex) ?: queue.getOrNull(pagerState.settledPage)
+                    Spacer(Modifier.height(14.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    Spacer(Modifier.height(14.dp))
+
+                    SectionLabel(
+                        title = "歌词显示模式",
+                        subtitle = if (karaokeLyricsEnabled) "逐字高亮（无字轴时自动逐行）" else "逐行高亮",
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                    ) {
+                        SelectablePill(
+                            label = "逐字高亮",
+                            selected = karaokeLyricsEnabled,
+                            onClick = { onKaraokeLyricsChange(true) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        SelectablePill(
+                            label = "逐行高亮",
+                            selected = !karaokeLyricsEnabled,
+                            onClick = { onKaraokeLyricsChange(false) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
                     if (moreTrack != null) {
                         val moreOffsetMs = lyricOffsets[moreTrack.id] ?: 0L
                         val fromBiliLyrics = LyricsCache.getEntry(moreTrack.id)?.fromBilibili == true
@@ -789,6 +841,21 @@ internal fun PlayerHomeScreen(
                                 onClick = { LyricsCache.adjustOffsetMs(moreTrack.id, 500L) },
                                 modifier = Modifier.weight(1f),
                             )
+                        }
+                    }
+
+                    if (moreTrack != null && onAddTrackToPlaylist != null) {
+                        Spacer(Modifier.height(14.dp))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                        Spacer(Modifier.height(12.dp))
+                        OutlinedButton(
+                            onClick = {
+                                showMore = false
+                                onAddTrackToPlaylist(moreTrack)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("添加到我的歌单")
                         }
                     }
 
@@ -1013,20 +1080,7 @@ internal fun PlayerHomeScreen(
                                     subtitle = if (scene.sceneModeId >= 0) "官方场景电台" else "本地频道模式",
                                     selected = selected,
                                     leading = {
-                                        Box(
-                                            Modifier
-                                                .size(40.dp)
-                                                .clip(RoundedCornerShape(12.dp))
-                                                .background(Color(0xFF14171A)),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            AsyncImage(
-                                                model = scene.cover,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(26.dp),
-                                                contentScale = ContentScale.Fit,
-                                            )
-                                        }
+                                        SceneModeIconBadge(coverUrl = scene.cover)
                                     },
                                     onClick = {
                                         showScenes = false
@@ -1115,7 +1169,10 @@ internal fun AmbientCoverBackdrop(coverUrl: String, intensity: Float) {
                     label = "ambient_cover",
                 ) { url ->
                     AsyncImage(
-                        model = url,
+                        model = ImageRequest.Builder(LocalContext.current)
+                            .data(url)
+                            .size(240)
+                            .build(),
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
@@ -1472,10 +1529,12 @@ internal fun FluidSeekBar(
 private fun SongInfoPage(
     track: Track,
     isCurrent: Boolean,
+    isPlaying: Boolean,
     quality: String,
     preview: Boolean,
     bilibiliCandidate: BilibiliCandidate?,
     lyricOffsetMs: Long,
+    karaokeEnabled: Boolean,
     lyrics: LyricsState,
     positionMs: State<Long>?,
     onSeek: (Long) -> Unit,
@@ -1626,6 +1685,8 @@ private fun SongInfoPage(
 
         LyricWindow(
             lyrics = lyrics,
+            isPlaying = isCurrent && isPlaying,
+            karaokeEnabled = karaokeEnabled,
             lyricOffsetMs = lyricOffsetMs,
             positionMs = positionMs,
             clickable = isCurrent,
@@ -1635,22 +1696,59 @@ private fun SongInfoPage(
     }
 }
 
-/** 页内第二屏（左滑进入）：舞台景深全屏歌词，带一键滑回封面胶囊按钮。 */
+private const val LYRIC_SLOT_INTRO = -1
+
+@Composable
+private fun rememberUnselectedLyricColor(): Color {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    return if (isDark) Color(0xFFB0B5BC) else Color(0xFF8C929B)
+}
+
+/** 页内第二屏（左滑进入）：清晰无模糊的全屏歌词舞台，支持统一排版无跳动扫光与前奏三点动画。 */
 @Composable
 private fun FullLyricsPane(
     lyrics: LyricsState,
+    isPlaying: Boolean,
+    karaokeEnabled: Boolean,
     lyricOffsetMs: Long,
     positionMs: State<Long>?,
     clickable: Boolean,
     onSeek: (Long) -> Unit,
     onBackToCover: () -> Unit,
 ) {
-    val activeIndex by remember(lyrics, positionMs, lyricOffsetMs) {
+    val hasKaraokeWords = remember(lyrics.lines) { lyrics.lines.any { it.words.isNotEmpty() } }
+    val smoothPosMs = rememberSmoothLyricPositionMs(
+        enabled = clickable && (hasKaraokeWords || lyrics.lines.isNotEmpty()),
+        isPlaying = isPlaying,
+        positionMs = positionMs,
+        lyricOffsetMs = lyricOffsetMs,
+    )
+    val firstStartMs = lyrics.lines.firstOrNull()?.startMs ?: 0L
+    val hasIntroDots = firstStartMs >= 800L
+    val activeLineIndex by remember(lyrics.lines, smoothPosMs) {
         derivedStateOf {
-            val position = (positionMs?.value ?: return@derivedStateOf -1) + lyricOffsetMs
+            val position = smoothPosMs.value
             lyrics.lines.indexOfLast { it.startMs <= position }
         }
     }
+    val activeSlot by remember(lyrics.lines, smoothPosMs, hasIntroDots) {
+        derivedStateOf {
+            val pos = smoothPosMs.value
+            val lineIdx = lyrics.lines.indexOfLast { it.startMs <= pos }
+            if (lineIdx < 0) {
+                if (hasIntroDots) LYRIC_SLOT_INTRO else 0
+            } else {
+                lineIdx
+            }
+        }
+    }
+
+    val litColor = MaterialTheme.colorScheme.primary
+    val unlitColor = rememberUnselectedLyricColor()
+    val density = LocalDensity.current
+    val horizontalPadPx = with(density) { 28.dp.toPx() }.toInt()
+    val scrollCurve = remember { CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f) }
+
     Box(Modifier.fillMaxSize()) {
         BoxWithConstraints(
             Modifier.fillMaxSize().padding(horizontal = 20.dp),
@@ -1665,64 +1763,148 @@ private fun FullLyricsPane(
                 )
                 lyrics.lines.isEmpty() -> Text(
                     "暂无歌词",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = unlitColor,
                 )
                 else -> {
                     val scrollState = rememberScrollState()
-                    val heights = remember(lyrics) { IntArray(lyrics.lines.size) }
+                    val slotCenters = remember(lyrics.lines) { mutableStateMapOf<Int, Float>() }
                     val viewportPx = constraints.maxHeight.toFloat()
-                    val centerPad = with(LocalDensity.current) { (viewportPx / 2f).toDp() }
-                    LaunchedEffect(activeIndex) {
-                        if (activeIndex < 0 || activeIndex >= heights.size) return@LaunchedEffect
-                        if (scrollState.isScrollInProgress) return@LaunchedEffect
-                        withFrameNanos { }
-                        withFrameNanos { }
-                        var before = 0
-                        for (i in 0 until activeIndex) before += heights[i]
-                        scrollState.animateScrollTo((before + heights[activeIndex] / 2).coerceAtLeast(0))
+                    val centerPad = with(density) { (viewportPx * 0.42f).toDp() }
+                    val maxLineWidthPx = (constraints.maxWidth - horizontalPadPx).coerceAtLeast(1)
+
+                    // 仅监听用户手指触控输入，彻底杜绝程序 animateScrollTo 被误判为手滑而引起暂停自动跳动
+                    var manualBrowsing by remember(lyrics.lines) { mutableStateOf(false) }
+                    var userScrollEpoch by remember(lyrics.lines) { mutableIntStateOf(0) }
+                    val userScrollDetector = remember {
+                        object : NestedScrollConnection {
+                            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                                if (source == NestedScrollSource.UserInput && abs(available.y) > 0.5f) {
+                                    manualBrowsing = true
+                                    userScrollEpoch++
+                                }
+                                return Offset.Zero
+                            }
+                        }
                     }
+                    LaunchedEffect(userScrollEpoch) {
+                        if (userScrollEpoch == 0) return@LaunchedEffect
+                        while (scrollState.isScrollInProgress) {
+                            delay(100L)
+                        }
+                        delay(2500L)
+                        manualBrowsing = false
+                    }
+
+                    LaunchedEffect(activeSlot, manualBrowsing, lyrics.lines) {
+                        if (manualBrowsing) return@LaunchedEffect
+                        var centerY = slotCenters[activeSlot]
+                        var waits = 0
+                        while (centerY == null && waits < 10) {
+                            withFrameNanos { }
+                            centerY = slotCenters[activeSlot]
+                            waits++
+                        }
+                        val targetCenter = centerY ?: return@LaunchedEffect
+                        val targetScroll = (targetCenter - viewportPx * 0.42f).roundToInt().coerceAtLeast(0)
+                        if (abs(scrollState.value - targetScroll) <= 1) return@LaunchedEffect
+                        scrollState.animateScrollTo(
+                            value = targetScroll,
+                            animationSpec = tween(durationMillis = 420, easing = scrollCurve),
+                        )
+                    }
+
                     Column(
-                        Modifier.fillMaxSize().verticalScroll(scrollState),
+                        Modifier
+                            .fillMaxSize()
+                            .verticalEdgeFade(edgeFraction = 0.11f)
+                            .nestedScroll(userScrollDetector)
+                            .verticalScroll(scrollState),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Spacer(Modifier.height(centerPad))
-                        lyrics.lines.forEachIndexed { index, line ->
-                            val active = index == activeIndex
-                            val distance = if (activeIndex >= 0) abs(index - activeIndex) else 10
-                            val targetAlpha = when {
-                                active -> 1.0f
-                                distance == 1 -> 0.65f
-                                distance == 2 -> 0.40f
-                                else -> 0.25f
+
+                        if (hasIntroDots) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onGloballyPositioned { coords ->
+                                        slotCenters[LYRIC_SLOT_INTRO] =
+                                            coords.positionInParent().y + coords.size.height * 0.5f
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                InterludeDotsRow(
+                                    active = activeLineIndex < 0,
+                                    isPlaying = isPlaying,
+                                    litColor = litColor,
+                                    unlitColor = unlitColor,
+                                    rowHeightDp = 44.dp,
+                                    dotRadiusDp = 4.6.dp,
+                                    dotSpacingDp = 16.dp,
+                                )
                             }
+                        }
+
+                        lyrics.lines.forEachIndexed { index, line ->
+                            val active = index == activeLineIndex
+                            val targetScale = if (active) 1.0f else 0.88f
+                            val animScale by animateFloatAsState(
+                                targetValue = targetScale,
+                                animationSpec = tween(280, easing = scrollCurve),
+                                label = "lyric_line_scale",
+                            )
+                            val karaokeGeom = if (karaokeEnabled && line.words.isNotEmpty()) {
+                                rememberKaraokeLineLayout(
+                                    line = line,
+                                    maxWidthPx = maxLineWidthPx,
+                                    fontSize = 22.sp,
+                                    lineHeight = 31.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            } else {
+                                null
+                            }
+
                             Box(
                                 Modifier
                                     .fillMaxWidth()
-                                    .onGloballyPositioned { heights[index] = it.size.height }
+                                    .onGloballyPositioned { coords ->
+                                        slotCenters[index] =
+                                            coords.positionInParent().y + coords.size.height * 0.5f
+                                    }
+                                    .graphicsLayer {
+                                        scaleX = animScale
+                                        scaleY = animScale
+                                    }
                                     .clip(RoundedCornerShape(14.dp))
                                     .clickable(enabled = clickable) {
+                                        manualBrowsing = false
                                         onSeek((line.startMs - lyricOffsetMs).coerceAtLeast(0L))
                                     }
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    .padding(horizontal = 14.dp, vertical = 9.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Text(
-                                    line.text,
-                                    textAlign = TextAlign.Center,
-                                    maxLines = Int.MAX_VALUE,
-                                    softWrap = true,
-                                    fontSize = if (active) 22.sp else 16.sp,
-                                    lineHeight = if (active) 30.sp else 24.sp,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (active) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface.copy(alpha = targetAlpha)
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                                )
+                                if (karaokeGeom != null) {
+                                    KaraokeSweepLineCanvas(
+                                        geom = karaokeGeom,
+                                        isActiveLine = active,
+                                        smoothPosMs = smoothPosMs,
+                                        litColor = litColor,
+                                        unlitColor = unlitColor,
+                                    )
+                                } else {
+                                    Text(
+                                        line.text,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = Int.MAX_VALUE,
+                                        softWrap = true,
+                                        fontSize = 22.sp,
+                                        lineHeight = 31.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (active) litColor else unlitColor,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
                             }
                         }
                         Spacer(Modifier.height(centerPad))
@@ -1787,22 +1969,50 @@ private fun InfoBadge(
     )
 }
 
-/** 固定高度的歌词窗：自动跟随、不可手动滚动；点词 seek，纵向滑动留给整页切歌。 */
+/** 固定高度的首页歌词窗：统一布局零跳动、前奏三点 loading 动画与像素级平滑逐字扫光。 */
 @Composable
 private fun LyricWindow(
     lyrics: LyricsState,
+    isPlaying: Boolean,
+    karaokeEnabled: Boolean,
     lyricOffsetMs: Long,
     positionMs: State<Long>?,
     clickable: Boolean,
     onLineClick: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val activeIndex by remember(lyrics, positionMs, lyricOffsetMs) {
+    val hasKaraokeWords = remember(lyrics.lines) { lyrics.lines.any { it.words.isNotEmpty() } }
+    val smoothPosMs = rememberSmoothLyricPositionMs(
+        enabled = clickable && (hasKaraokeWords || lyrics.lines.isNotEmpty()),
+        isPlaying = isPlaying,
+        positionMs = positionMs,
+        lyricOffsetMs = lyricOffsetMs,
+    )
+    val firstStartMs = lyrics.lines.firstOrNull()?.startMs ?: 0L
+    val hasIntroDots = firstStartMs >= 800L
+    val activeLineIndex by remember(lyrics.lines, smoothPosMs) {
         derivedStateOf {
-            val position = (positionMs?.value ?: return@derivedStateOf -1) + lyricOffsetMs
+            val position = smoothPosMs.value
             lyrics.lines.indexOfLast { it.startMs <= position }
         }
     }
+    val activeSlot by remember(lyrics.lines, smoothPosMs, hasIntroDots) {
+        derivedStateOf {
+            val lineIdx = lyrics.lines.indexOfLast { it.startMs <= smoothPosMs.value }
+            if (lineIdx < 0) {
+                if (hasIntroDots) LYRIC_SLOT_INTRO else 0
+            } else {
+                lineIdx
+            }
+        }
+    }
+
+    val litColor = MaterialTheme.colorScheme.primary
+    val unlitColor = rememberUnselectedLyricColor()
+    val density = LocalDensity.current
+    val horizontalPadPx = with(density) { 12.dp.toPx() }.toInt()
+    val scrollCurve = remember { CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f) }
+
     BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
         when {
             lyrics.loading -> CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
@@ -1815,65 +2025,191 @@ private fun LyricWindow(
             lyrics.lines.isEmpty() -> Text(
                 "暂无歌词",
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = unlitColor,
             )
             else -> {
                 val scrollState = rememberScrollState()
-                val heights = remember(lyrics) { IntArray(lyrics.lines.size) }
+                val slotCenters = remember(lyrics.lines) { mutableStateMapOf<Int, Float>() }
                 val viewportPx = constraints.maxHeight.toFloat()
-                val centerPad = with(LocalDensity.current) { (viewportPx / 2f).toDp() }
-                LaunchedEffect(activeIndex) {
-                    if (activeIndex < 0 || activeIndex >= heights.size) return@LaunchedEffect
-                    withFrameNanos { }
-                    withFrameNanos { }
-                    var before = 0
-                    for (i in 0 until activeIndex) before += heights[i]
-                    scrollState.animateScrollTo((before + heights[activeIndex] / 2).coerceAtLeast(0))
+                val centerPad = with(density) { (viewportPx * 0.40f).toDp() }
+                val maxLineWidthPx = (constraints.maxWidth - horizontalPadPx).coerceAtLeast(1)
+
+                LaunchedEffect(activeSlot, lyrics.lines) {
+                    var centerY = slotCenters[activeSlot]
+                    var waits = 0
+                    while (centerY == null && waits < 10) {
+                        withFrameNanos { }
+                        centerY = slotCenters[activeSlot]
+                        waits++
+                    }
+                    val targetCenter = centerY ?: return@LaunchedEffect
+                    val targetScroll = (targetCenter - viewportPx * 0.44f).roundToInt().coerceAtLeast(0)
+                    if (abs(scrollState.value - targetScroll) <= 1) return@LaunchedEffect
+                    scrollState.animateScrollTo(
+                        value = targetScroll,
+                        animationSpec = tween(durationMillis = 380, easing = scrollCurve),
+                    )
                 }
                 Column(
-                    Modifier.fillMaxSize().verticalScroll(scrollState, enabled = false),
+                    Modifier
+                        .fillMaxSize()
+                        .verticalEdgeFade(edgeFraction = 0.20f)
+                        .verticalScroll(scrollState, enabled = false),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Spacer(Modifier.height(centerPad))
+
+                    if (hasIntroDots) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { coords ->
+                                    slotCenters[LYRIC_SLOT_INTRO] =
+                                        coords.positionInParent().y + coords.size.height * 0.5f
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            InterludeDotsRow(
+                                active = activeLineIndex < 0,
+                                isPlaying = isPlaying,
+                                litColor = litColor,
+                                unlitColor = unlitColor,
+                                rowHeightDp = 28.dp,
+                                dotRadiusDp = 3.5.dp,
+                                dotSpacingDp = 12.dp,
+                            )
+                        }
+                    }
+
                     lyrics.lines.forEachIndexed { index, line ->
-                        val active = index == activeIndex
-                        val distance = if (activeIndex >= 0) abs(index - activeIndex) else 10
-                        val targetAlpha = when {
-                            active -> 1.0f
-                            distance == 1 -> 0.58f
-                            else -> 0.30f
+                        val active = index == activeLineIndex
+                        val targetScale = if (active) 1.0f else 0.84f
+                        val animScale by animateFloatAsState(
+                            targetValue = targetScale,
+                            animationSpec = tween(260, easing = scrollCurve),
+                            label = "window_lyric_scale",
+                        )
+                        val karaokeGeom = if (karaokeEnabled && line.words.isNotEmpty()) {
+                            rememberKaraokeLineLayout(
+                                line = line,
+                                maxWidthPx = maxLineWidthPx,
+                                fontSize = 16.sp,
+                                lineHeight = 22.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        } else {
+                            null
                         }
                         Box(
                             Modifier
                                 .fillMaxWidth()
-                                .onGloballyPositioned { heights[index] = it.size.height }
+                                .onGloballyPositioned { coords ->
+                                    slotCenters[index] =
+                                        coords.positionInParent().y + coords.size.height * 0.5f
+                                }
+                                .graphicsLayer {
+                                    scaleX = animScale
+                                    scaleY = animScale
+                                }
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable(enabled = clickable) { onLineClick(line.startMs) }
-                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                line.text,
-                                textAlign = TextAlign.Center,
-                                maxLines = Int.MAX_VALUE,
-                                softWrap = true,
-                                fontSize = if (active) 17.sp else 13.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                color = if (active) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface.copy(alpha = targetAlpha)
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 2.dp, vertical = 2.dp),
-                            )
+                            if (karaokeGeom != null) {
+                                KaraokeSweepLineCanvas(
+                                    geom = karaokeGeom,
+                                    isActiveLine = active,
+                                    smoothPosMs = smoothPosMs,
+                                    litColor = litColor,
+                                    unlitColor = unlitColor,
+                                )
+                            } else {
+                                Text(
+                                    line.text,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = Int.MAX_VALUE,
+                                    softWrap = true,
+                                    fontSize = 16.sp,
+                                    lineHeight = 22.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (active) litColor else unlitColor,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                         }
                     }
                     Spacer(Modifier.height(centerPad))
                 }
             }
         }
+    }
+}
+
+private fun Modifier.verticalEdgeFade(edgeFraction: Float): Modifier = this
+    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    .drawWithContent {
+        drawContent()
+        val f = edgeFraction.coerceIn(0.01f, 0.45f)
+        drawRect(
+            brush = Brush.verticalGradient(
+                0f to Color.Transparent,
+                f to Color.Black,
+                (1f - f) to Color.Black,
+                1f to Color.Transparent,
+            ),
+            blendMode = BlendMode.DstIn,
+        )
+    }
+
+/**
+ * 为逐字扫光与切行提供统一的 60fps 平滑毫秒时钟：
+ * 暂停时严格锁定当前进度不推进；仅在真实 seek（误差 > 350ms）时重锚，其余微小差值平稳收敛。
+ */
+@Composable
+private fun rememberSmoothLyricPositionMs(
+    enabled: Boolean,
+    isPlaying: Boolean,
+    positionMs: State<Long>?,
+    lyricOffsetMs: Long,
+): State<Long> {
+    val smooth = remember(positionMs) { mutableLongStateOf(positionMs?.value ?: 0L) }
+    LaunchedEffect(enabled, isPlaying, positionMs, lyricOffsetMs) {
+        if (!enabled || !isPlaying || positionMs == null) {
+            smooth.longValue = (positionMs?.value ?: 0L) + lyricOffsetMs
+            return@LaunchedEffect
+        }
+        var lastFrameMs = -1L
+        var clockMs = positionMs.value
+        smooth.longValue = clockMs + lyricOffsetMs
+        while (isActive) {
+            withFrameMillis { frameMs ->
+                val rawPos = positionMs.value
+                if (lastFrameMs < 0L) {
+                    lastFrameMs = frameMs
+                    clockMs = rawPos
+                } else {
+                    val dt = (frameMs - lastFrameMs).coerceIn(0L, 64L)
+                    lastFrameMs = frameMs
+                    val nextClock = clockMs + dt
+                    val diff = rawPos - nextClock
+                    clockMs = when {
+                        abs(diff) > 350L -> rawPos
+                        diff > 20L -> nextClock + (diff / 6L)
+                        diff < -30L -> clockMs + (dt * 0.8f).roundToInt().toLong()
+                        else -> nextClock
+                    }
+                }
+                smooth.longValue = clockMs + lyricOffsetMs
+            }
+        }
+    }
+    return if (!enabled || !isPlaying || positionMs == null) {
+        remember(positionMs, lyricOffsetMs) {
+            derivedStateOf { (positionMs?.value ?: 0L) + lyricOffsetMs }
+        }
+    } else {
+        smooth
     }
 }
 

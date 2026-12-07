@@ -358,7 +358,14 @@ internal object BilibiliAudioRepository {
                     .replace("♪", "")
                     .trim()
                 if (cleanText.isEmpty()) continue
-                add(LyricLine(startMs = (fromSec * 1000.0).toLong(), text = cleanText))
+                add(
+                    LyricLine(
+                        startMs = (fromSec * 1000.0).toLong(),
+                        durationMs = 0L,
+                        text = cleanText,
+                        words = emptyList(),
+                    ),
+                )
             }
         }
         if (lines.isNotEmpty()) {
