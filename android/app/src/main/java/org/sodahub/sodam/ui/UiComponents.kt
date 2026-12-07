@@ -61,8 +61,10 @@ import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import coil.compose.AsyncImage
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -194,6 +196,24 @@ internal fun SectionLabel(
 }
 
 /**
+ * 计算药丸 / 词条标签在明暗主题下的未选中底色与边框色，避免深色模式下与卡片融成一体。
+ */
+@Composable
+internal fun neutralChipColors(isDark: Boolean): Pair<Color, Color> {
+    val bg = if (isDark) {
+        lerp(MaterialTheme.colorScheme.surfaceVariant, Color.White, 0.04f).copy(alpha = 0.72f)
+    } else {
+        MaterialTheme.colorScheme.surface.copy(alpha = 0.78f)
+    }
+    val border = if (isDark) {
+        lerp(MaterialTheme.colorScheme.outline, Color.White, 0.16f).copy(alpha = 0.62f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.60f)
+    }
+    return bg to border
+}
+
+/**
  * 卡片内选项药丸（Selectable Pill）：支持主题色高光动画过渡。
  */
 @Composable
@@ -203,20 +223,20 @@ internal fun SelectablePill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val (unselectedBg, unselectedBorder) = neutralChipColors(isDark)
+    val unselectedContent = if (isDark) {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f)
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
     val bgColor by animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.primary
-        } else {
-            MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
-        },
+        targetValue = if (selected) MaterialTheme.colorScheme.primary else unselectedBg,
         label = "pill_bg",
     )
     val contentColor by animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.onPrimary
-        } else {
-            MaterialTheme.colorScheme.onSurfaceVariant
-        },
+        targetValue = if (selected) MaterialTheme.colorScheme.onPrimary else unselectedContent,
         label = "pill_fg",
     )
     Box(
@@ -224,8 +244,8 @@ internal fun SelectablePill(
             .clip(RoundedCornerShape(14.dp))
             .background(bgColor)
             .border(
-                width = if (selected) 0.dp else 0.8.dp,
-                color = if (selected) Color.Transparent else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                width = if (selected) 0.dp else if (isDark) 0.9.dp else 0.8.dp,
+                color = if (selected) Color.Transparent else unselectedBorder,
                 shape = RoundedCornerShape(14.dp),
             )
             .bounceClick(scaleDown = 0.94f, onClick = onClick)
@@ -239,6 +259,31 @@ internal fun SelectablePill(
             ),
             color = contentColor,
             maxLines = 1,
+        )
+    }
+}
+
+/**
+ * 听歌模式 / 随心频道场景图标容器：
+ * 官方场景图标普遍为浅色线性透明图，统一置于深色圆角底块上，防止浅色模式下与底色融为一体。
+ */
+@Composable
+internal fun SceneModeIconBadge(
+    coverUrl: String,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .size(40.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF14171A)),
+        contentAlignment = Alignment.Center,
+    ) {
+        AsyncImage(
+            model = coverUrl,
+            contentDescription = null,
+            modifier = Modifier.size(26.dp),
+            contentScale = ContentScale.Fit,
         )
     }
 }

@@ -196,8 +196,8 @@ internal fun <T> LiquidGlassBottomBar(
                     highlight = {
                         if (hasRuntimeShader) {
                             Highlight.Default.copy(
-                                width = 1.dp,
-                                alpha = 0.75f,
+                                width = 0.65.dp,
+                                alpha = if (isDark) 0.36f else 0.48f,
                             )
                         } else {
                             null
@@ -214,7 +214,10 @@ internal fun <T> LiquidGlassBottomBar(
                         drawRect(containerColor)
                     },
                     onDrawFront = {
-                        drawGlassBevelBorder(isDark = isDark, intensity = 1f)
+                        drawGlassBevelBorder(
+                            isDark = isDark,
+                            hasRuntimeShader = hasRuntimeShader,
+                        )
                     },
                 ),
         )
@@ -355,8 +358,8 @@ internal fun <T> LiquidGlassBottomBar(
                         highlight = {
                             if (hasRuntimeShader && liquidFactor > 0.02f) {
                                 Highlight.Default.copy(
-                                    width = 1.dp,
-                                    alpha = liquidFactor,
+                                    width = 0.65.dp,
+                                    alpha = 0.65f * liquidFactor,
                                 )
                             } else {
                                 null
@@ -413,7 +416,7 @@ internal fun <T> LiquidGlassBottomBar(
                         onDrawFront = {
                             drawDropletRim(
                                 isDark = isDark,
-                                accent = primary,
+                                hasRuntimeShader = hasRuntimeShader,
                                 liquidFactor = liquidFactor,
                             )
                         },
@@ -425,32 +428,41 @@ internal fun <T> LiquidGlassBottomBar(
 
 private fun DrawScope.drawGlassBevelBorder(
     isDark: Boolean,
-    intensity: Float,
+    hasRuntimeShader: Boolean,
 ) {
     val radius = size.height * 0.5f
-    val outerStroke = 1.25.dp.toPx()
-    val bevelInset = 1.1.dp.toPx()
+    if (hasRuntimeShader) {
+        // Android 13+ 已有 backdrop 原生 Highlight，此处仅补极细极淡的外轮廓防止融底，避免多重叠加发硬
+        drawRoundRect(
+            color = if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.07f),
+            cornerRadius = CornerRadius(radius, radius),
+            style = Stroke(width = 0.6.dp.toPx()),
+        )
+        return
+    }
 
-    // 外圈高对比分隔边界，确保浅色/深色页面上底座都能清晰浮起
+    val outerStroke = 0.65.dp.toPx()
+    val bevelInset = 0.7.dp.toPx()
+
+    // Android 12 及以下缺少原生 Highlight，使用轻柔细外框 + 低饱和斜角高光模拟玻璃边缘
     drawRoundRect(
-        color = if (isDark) Color.White.copy(alpha = 0.28f * intensity) else Color.Black.copy(alpha = 0.13f * intensity),
+        color = if (isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f),
         cornerRadius = CornerRadius(radius, radius),
         style = Stroke(width = outerStroke),
     )
 
-    // 内侧斜角玻璃棱光环
     val innerBrush = Brush.linearGradient(
         colors = if (isDark) {
             listOf(
-                Color.White.copy(alpha = 0.62f * intensity),
-                Color.White.copy(alpha = 0.14f * intensity),
-                Color.White.copy(alpha = 0.36f * intensity),
+                Color.White.copy(alpha = 0.24f),
+                Color.White.copy(alpha = 0.06f),
+                Color.White.copy(alpha = 0.16f),
             )
         } else {
             listOf(
-                Color.White.copy(alpha = 0.98f * intensity),
-                Color.Black.copy(alpha = 0.10f * intensity),
-                Color.White.copy(alpha = 0.88f * intensity),
+                Color.White.copy(alpha = 0.72f),
+                Color.Black.copy(alpha = 0.06f),
+                Color.White.copy(alpha = 0.52f),
             )
         },
         start = Offset.Zero,
@@ -464,39 +476,32 @@ private fun DrawScope.drawGlassBevelBorder(
             (size.height - bevelInset * 2f).coerceAtLeast(0f),
         ),
         cornerRadius = CornerRadius((radius - bevelInset).coerceAtLeast(0f), (radius - bevelInset).coerceAtLeast(0f)),
-        style = Stroke(width = 1.1.dp.toPx()),
+        style = Stroke(width = 0.75.dp.toPx()),
     )
 }
 
 private fun DrawScope.drawDropletRim(
     isDark: Boolean,
-    accent: Color,
+    hasRuntimeShader: Boolean,
     liquidFactor: Float,
 ) {
-    // 静止态与交互态均保留清晰立体的高对比度玻璃斜角描边，确保选中的水滴胶囊在透亮底栏中一眼可见
+    // 静止态使用极轻柔和的 0.6dp 玻璃微光边；交互态在已有原生 Highlight 时仅克制补边，不叠厚框
     val radius = size.height * 0.5f
-    val mainStroke = (1.2f + 0.45f * liquidFactor).dp.toPx()
-
-    if (!isDark) {
-        drawRoundRect(
-            color = Color.Black.copy(alpha = 0.10f + 0.08f * liquidFactor),
-            cornerRadius = CornerRadius(radius, radius),
-            style = Stroke(width = 0.9.dp.toPx()),
-        )
-    }
+    val mainStroke = (0.6.dp.toPx() + 0.35.dp.toPx() * liquidFactor)
+    val rimAlphaScale = if (hasRuntimeShader) 1f - 0.35f * liquidFactor else 1f
 
     val rimBrush = Brush.linearGradient(
         colors = if (isDark) {
             listOf(
-                Color.White.copy(alpha = 0.72f + 0.24f * liquidFactor),
-                accent.copy(alpha = 0.28f + 0.20f * liquidFactor),
-                Color.White.copy(alpha = 0.42f + 0.25f * liquidFactor),
+                Color.White.copy(alpha = (0.20f + 0.28f * liquidFactor) * rimAlphaScale),
+                Color.White.copy(alpha = (0.06f + 0.10f * liquidFactor) * rimAlphaScale),
+                Color.White.copy(alpha = (0.14f + 0.22f * liquidFactor) * rimAlphaScale),
             )
         } else {
             listOf(
-                Color.White.copy(alpha = 0.98f),
-                Color.Black.copy(alpha = 0.12f + 0.08f * liquidFactor),
-                accent.copy(alpha = 0.36f + 0.22f * liquidFactor),
+                Color.White.copy(alpha = (0.56f + 0.26f * liquidFactor) * rimAlphaScale),
+                Color.Black.copy(alpha = (0.05f + 0.04f * liquidFactor) * rimAlphaScale),
+                Color.White.copy(alpha = (0.38f + 0.26f * liquidFactor) * rimAlphaScale),
             )
         },
         start = Offset(0f, 0f),
