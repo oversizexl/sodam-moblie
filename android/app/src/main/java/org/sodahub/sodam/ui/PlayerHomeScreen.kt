@@ -99,7 +99,9 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -340,6 +342,11 @@ internal fun PlayerHomeScreen(
     }
 
     val activeTrack = queue.getOrNull(currentIndex) ?: queue.getOrNull(pagerState.currentPage)
+    val backdropColors = rememberAmbientCoverColors(activeTrack?.cover.orEmpty())
+    val lyricPalette = rememberLyricPalette(
+        backdropColors = backdropColors,
+        backdropIntensity = backdropAlpha,
+    )
     val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
 
     Surface(Modifier.fillMaxSize()) {
@@ -348,6 +355,7 @@ internal fun PlayerHomeScreen(
             AmbientCoverBackdrop(
                 coverUrl = activeTrack?.cover.orEmpty(),
                 intensity = backdropAlpha,
+                extractedColorsOverride = backdropColors,
             )
 
             Column(
@@ -601,6 +609,7 @@ internal fun PlayerHomeScreen(
                                                 bilibiliCandidate = biliMatch,
                                                 lyricOffsetMs = trackLyricOffsetMs,
                                                 karaokeEnabled = karaokeLyricsEnabled,
+                                                lyricPalette = lyricPalette,
                                                 lyrics = lyrics,
                                                 positionMs = activePosition,
                                                 onSeek = onSeek,
@@ -616,6 +625,7 @@ internal fun PlayerHomeScreen(
                                                 lyrics = lyrics,
                                                 isPlaying = isCurrent && isPlaying,
                                                 karaokeEnabled = karaokeLyricsEnabled,
+                                                lyricPalette = lyricPalette,
                                                 lyricOffsetMs = trackLyricOffsetMs,
                                                 positionMs = activePosition,
                                                 clickable = isCurrent,
@@ -1107,11 +1117,9 @@ internal fun PlayerHomeScreen(
  * 3. 背景透明度（浓度）由 [intensity]（0f..1f）实时驱动，支持在设置页自定义。
  */
 @Composable
-internal fun AmbientCoverBackdrop(coverUrl: String, intensity: Float) {
+internal fun rememberAmbientCoverColors(coverUrl: String): Pair<Color, Color> {
     val context = LocalContext.current
-    val surface = MaterialTheme.colorScheme.background
     val fallbackPrimary = MaterialTheme.colorScheme.primary
-
     var extractedColors by remember { mutableStateOf(fallbackPrimary to fallbackPrimary) }
     LaunchedEffect(coverUrl, fallbackPrimary) {
         if (coverUrl.isBlank()) {
@@ -1132,6 +1140,17 @@ internal fun AmbientCoverBackdrop(coverUrl: String, intensity: Float) {
         }
         if (colors != null) extractedColors = colors
     }
+    return extractedColors
+}
+
+@Composable
+internal fun AmbientCoverBackdrop(
+    coverUrl: String,
+    intensity: Float,
+    extractedColorsOverride: Pair<Color, Color>? = null,
+) {
+    val surface = MaterialTheme.colorScheme.background
+    val extractedColors = extractedColorsOverride ?: rememberAmbientCoverColors(coverUrl)
 
     val topTone by animateColorAsState(
         targetValue = extractedColors.first,
@@ -1144,6 +1163,11 @@ internal fun AmbientCoverBackdrop(coverUrl: String, intensity: Float) {
         label = "backdrop_tone2",
     )
     val strength = intensity.coerceIn(0f, 1f)
+    val isLightSurface = surface.luminance() >= 0.5f
+    val coverIsDark = (topTone.luminance() * 0.5f + bottomTone.luminance() * 0.5f) < 0.42f
+    val topOverlayAlpha = if (isLightSurface && coverIsDark && strength > 0.1f) 0.36f else 0.26f
+    val midOverlayAlpha = if (isLightSurface && coverIsDark && strength > 0.1f) 0.54f else 0.44f
+    val botOverlayAlpha = if (isLightSurface && coverIsDark && strength > 0.1f) 0.66f else 0.60f
 
     Box(Modifier.fillMaxSize().background(surface)) {
         if (strength > 0.01f) {
@@ -1190,9 +1214,9 @@ internal fun AmbientCoverBackdrop(coverUrl: String, intensity: Float) {
                 .fillMaxSize()
                 .background(
                     Brush.verticalGradient(
-                        0.0f to surface.copy(alpha = 0.24f),
-                        0.55f to surface.copy(alpha = 0.42f),
-                        1.0f to surface.copy(alpha = 0.58f),
+                        0.0f to surface.copy(alpha = topOverlayAlpha),
+                        0.55f to surface.copy(alpha = midOverlayAlpha),
+                        1.0f to surface.copy(alpha = botOverlayAlpha),
                     ),
                 ),
         )
@@ -1283,6 +1307,7 @@ private fun BottomControls(
             positionMs = position,
             durationMs = duration,
             enabled = enabled,
+            loading = loading,
             onSeek = onSeek,
         )
 
@@ -1535,6 +1560,7 @@ private fun SongInfoPage(
     bilibiliCandidate: BilibiliCandidate?,
     lyricOffsetMs: Long,
     karaokeEnabled: Boolean,
+    lyricPalette: LyricPalette,
     lyrics: LyricsState,
     positionMs: State<Long>?,
     onSeek: (Long) -> Unit,
@@ -1687,6 +1713,7 @@ private fun SongInfoPage(
             lyrics = lyrics,
             isPlaying = isCurrent && isPlaying,
             karaokeEnabled = karaokeEnabled,
+            lyricPalette = lyricPalette,
             lyricOffsetMs = lyricOffsetMs,
             positionMs = positionMs,
             clickable = isCurrent,
@@ -1698,10 +1725,118 @@ private fun SongInfoPage(
 
 private const val LYRIC_SLOT_INTRO = -1
 
+private data class LyricPalette(
+    val litColor: Color,
+    val unlitColor: Color,
+    val textShadow: Shadow,
+)
+
+private fun wcagContrastRatio(a: Color, b: Color): Float {
+    val l1 = a.luminance()
+    val l2 = b.luminance()
+    val lighter = maxOf(l1, l2)
+    val darker = minOf(l1, l2)
+    return (lighter + 0.05f) / (darker + 0.05f)
+}
+
+/**
+ * 动态背景下的歌词自适应配色：
+ * - 未激活歌词弃用不透明死灰，改用与底板反差相反的高对比基色叠加透明通道，随氛围流光自然混色不显脏；
+ * - 控制甜点透明度并针对单色/中性主题加大明暗阶差，同时对高亮色做背景撞色保护。
+ */
 @Composable
-private fun rememberUnselectedLyricColor(): Color {
-    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    return if (isDark) Color(0xFFB0B5BC) else Color(0xFF8C929B)
+private fun rememberLyricPalette(
+    backdropColors: Pair<Color, Color>,
+    backdropIntensity: Float,
+): LyricPalette {
+    val surface = MaterialTheme.colorScheme.background
+    val primary = MaterialTheme.colorScheme.primary
+    val strength = backdropIntensity.coerceIn(0f, 1f)
+    val density = LocalDensity.current
+    val shadowBlurPx = with(density) { 2.dp.toPx() }
+
+    val animTop by animateColorAsState(
+        targetValue = backdropColors.first,
+        animationSpec = tween(750),
+        label = "lyric_bg_top",
+    )
+    val animBot by animateColorAsState(
+        targetValue = backdropColors.second,
+        animationSpec = tween(750),
+        label = "lyric_bg_bot",
+    )
+
+    // 估算中部歌词区域与 AmbientCoverBackdrop 保护层叠加后的有效底色
+    val approxBg = remember(surface, animTop, animBot, strength) {
+        if (strength <= 0.01f) {
+            surface
+        } else {
+            val isLight = surface.luminance() >= 0.5f
+            val coverAvg = lerp(animTop, animBot, 0.5f)
+            val coverIsDark = coverAvg.luminance() < 0.42f
+            val midOverlayAlpha = if (isLight && coverIsDark && strength > 0.1f) 0.54f else 0.44f
+            val underGlow = lerp(surface, coverAvg, (strength * 0.52f).coerceIn(0f, 0.85f))
+            lerp(underGlow, surface, midOverlayAlpha)
+        }
+    }
+
+    val isDarkBg = approxBg.luminance() < 0.45f
+    val maxCh = maxOf(primary.red, primary.green, primary.blue)
+    val minCh = minOf(primary.red, primary.green, primary.blue)
+    val isLowSaturation = (maxCh - minCh) < 0.14f
+
+    // 1. 未激活歌词：基于高对比前景色 + 半透明甜点区间，必要时补足最低可读对比度
+    val unlitBase = if (isDarkBg) Color.White else Color(0xFF141619)
+    val targetAlpha = when {
+        isDarkBg && isLowSaturation -> 0.34f
+        isDarkBg -> 0.44f
+        isLowSaturation -> 0.32f
+        else -> 0.42f
+    }
+    val minContrast = if (isDarkBg) 2.5f else 2.7f
+    var resolvedAlpha = targetAlpha
+    while (resolvedAlpha < 0.64f) {
+        val composited = lerp(approxBg, unlitBase, resolvedAlpha)
+        if (wcagContrastRatio(composited, approxBg) >= minContrast) break
+        resolvedAlpha += 0.04f
+    }
+    val unlitColor = unlitBase.copy(alpha = resolvedAlpha.coerceAtMost(0.64f))
+
+    // 2. 已激活高亮歌词：保住主题色相，并与估算底色保持 >= 3.8:1 的清晰对比度，防止同色撞背景
+    val contrastAnchor = if (isDarkBg) Color.White else Color(0xFF0E1014)
+    var litColor = if (isLowSaturation) {
+        lerp(primary, contrastAnchor, if (isDarkBg) 0.75f else 0.65f)
+    } else {
+        primary
+    }
+    if (wcagContrastRatio(litColor, approxBg) < 3.8f) {
+        var step = 0.15f
+        while (step <= 1.0f) {
+            val candidate = lerp(litColor, contrastAnchor, step)
+            if (wcagContrastRatio(candidate, approxBg) >= 3.8f) {
+                litColor = candidate
+                break
+            }
+            step += 0.15f
+        }
+        if (wcagContrastRatio(litColor, approxBg) < 3.8f) {
+            litColor = contrastAnchor
+        }
+    }
+
+    // 3. 动态氛围开启时叠加轻微反向文字阴影，抑制封面亮暗斑块穿透文字边缘
+    val textShadow = if (strength > 0.05f) {
+        val shadowBase = if (isDarkBg) Color.Black.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.28f)
+        Shadow(color = shadowBase, offset = Offset.Zero, blurRadius = shadowBlurPx)
+    } else {
+        Shadow.None
+    }
+
+    return LyricPalette(
+        litColor = litColor,
+        unlitColor = unlitColor,
+        textShadow = textShadow,
+    )
 }
 
 /** 页内第二屏（左滑进入）：清晰无模糊的全屏歌词舞台，支持统一排版无跳动扫光与前奏三点动画。 */
@@ -1710,6 +1845,7 @@ private fun FullLyricsPane(
     lyrics: LyricsState,
     isPlaying: Boolean,
     karaokeEnabled: Boolean,
+    lyricPalette: LyricPalette,
     lyricOffsetMs: Long,
     positionMs: State<Long>?,
     clickable: Boolean,
@@ -1743,8 +1879,9 @@ private fun FullLyricsPane(
         }
     }
 
-    val litColor = MaterialTheme.colorScheme.primary
-    val unlitColor = rememberUnselectedLyricColor()
+    val litColor = lyricPalette.litColor
+    val unlitColor = lyricPalette.unlitColor
+    val textShadow = lyricPalette.textShadow
     val density = LocalDensity.current
     val horizontalPadPx = with(density) { 28.dp.toPx() }.toInt()
     val scrollCurve = remember { CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f) }
@@ -1891,6 +2028,7 @@ private fun FullLyricsPane(
                                         smoothPosMs = smoothPosMs,
                                         litColor = litColor,
                                         unlitColor = unlitColor,
+                                        textShadow = textShadow,
                                     )
                                 } else {
                                     Text(
@@ -1898,9 +2036,12 @@ private fun FullLyricsPane(
                                         textAlign = TextAlign.Center,
                                         maxLines = Int.MAX_VALUE,
                                         softWrap = true,
-                                        fontSize = 22.sp,
-                                        lineHeight = 31.sp,
-                                        fontWeight = FontWeight.Bold,
+                                        style = TextStyle(
+                                            fontSize = 22.sp,
+                                            lineHeight = 31.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            shadow = textShadow,
+                                        ),
                                         color = if (active) litColor else unlitColor,
                                         modifier = Modifier.fillMaxWidth(),
                                     )
@@ -1975,6 +2116,7 @@ private fun LyricWindow(
     lyrics: LyricsState,
     isPlaying: Boolean,
     karaokeEnabled: Boolean,
+    lyricPalette: LyricPalette,
     lyricOffsetMs: Long,
     positionMs: State<Long>?,
     clickable: Boolean,
@@ -2007,8 +2149,9 @@ private fun LyricWindow(
         }
     }
 
-    val litColor = MaterialTheme.colorScheme.primary
-    val unlitColor = rememberUnselectedLyricColor()
+    val litColor = lyricPalette.litColor
+    val unlitColor = lyricPalette.unlitColor
+    val textShadow = lyricPalette.textShadow
     val density = LocalDensity.current
     val horizontalPadPx = with(density) { 12.dp.toPx() }.toInt()
     val scrollCurve = remember { CubicBezierEasing(0.25f, 0.1f, 0.25f, 1.0f) }
@@ -2123,6 +2266,7 @@ private fun LyricWindow(
                                     smoothPosMs = smoothPosMs,
                                     litColor = litColor,
                                     unlitColor = unlitColor,
+                                    textShadow = textShadow,
                                 )
                             } else {
                                 Text(
@@ -2130,9 +2274,12 @@ private fun LyricWindow(
                                     textAlign = TextAlign.Center,
                                     maxLines = Int.MAX_VALUE,
                                     softWrap = true,
-                                    fontSize = 16.sp,
-                                    lineHeight = 22.sp,
-                                    fontWeight = FontWeight.Bold,
+                                    style = TextStyle(
+                                        fontSize = 16.sp,
+                                        lineHeight = 22.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        shadow = textShadow,
+                                    ),
                                     color = if (active) litColor else unlitColor,
                                     modifier = Modifier.fillMaxWidth(),
                                 )

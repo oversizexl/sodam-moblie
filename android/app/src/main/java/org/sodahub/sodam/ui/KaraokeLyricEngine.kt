@@ -251,6 +251,7 @@ internal fun KaraokeSweepLineCanvas(
     smoothPosMs: State<Long>,
     litColor: Color,
     unlitColor: Color,
+    textShadow: Shadow = Shadow.None,
     modifier: Modifier = Modifier,
 ) {
     val heightDp = with(LocalDensity.current) { geom.totalHeightPx.toDp() }
@@ -267,7 +268,7 @@ internal fun KaraokeSweepLineCanvas(
                     textLayoutResult = token.layout,
                     color = unlitColor,
                     topLeft = Offset(token.x, token.y),
-                    shadow = Shadow.None,
+                    shadow = textShadow,
                 )
             }
             return@Canvas
@@ -291,7 +292,7 @@ internal fun KaraokeSweepLineCanvas(
                         textLayoutResult = token.layout,
                         color = unlitColor,
                         topLeft = topLeft,
-                        shadow = Shadow.None,
+                        shadow = textShadow,
                     )
                 }
                 gradStart >= token.width -> {
@@ -299,7 +300,7 @@ internal fun KaraokeSweepLineCanvas(
                         textLayoutResult = token.layout,
                         color = litColor,
                         topLeft = topLeft,
-                        shadow = Shadow.None,
+                        shadow = textShadow,
                     )
                 }
                 else -> {
@@ -311,7 +312,7 @@ internal fun KaraokeSweepLineCanvas(
                             blurRadius = glowRadiusPx,
                         )
                     } else {
-                        Shadow.None
+                        textShadow
                     }
                     drawText(
                         textLayoutResult = token.layout,
