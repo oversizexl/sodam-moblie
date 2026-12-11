@@ -27,6 +27,7 @@ use sodam_core::config::{
     BUILTIN_COMMUNITY_SIGNER_TOKEN, BUILTIN_COMMUNITY_SIGNER_URL, DEFAULT_SIGNER_TOKEN,
     DEFAULT_SIGNER_URL,
 };
+use sodam_core::models::{sanitize_lyric_lines, SanitizableLyricLine};
 
 uniffi::setup_scaffolding!();
 
@@ -310,6 +311,21 @@ pub struct LyricLine {
     pub duration_ms: i64,
     pub text: String,
     pub words: Vec<LyricWord>,
+}
+
+impl SanitizableLyricLine for LyricLine {
+    fn lyric_text(&self) -> &str {
+        &self.text
+    }
+
+    fn strip_word_timeline(&mut self) {
+        self.words.clear();
+    }
+
+    fn set_static_timing(&mut self) {
+        self.start_ms = 0;
+        self.duration_ms = 0;
+    }
 }
 
 /// 签名服务条目（内置节点与自定义节点共用结构）。
@@ -1901,6 +1917,8 @@ fn parse_soda_rich_lyrics(raw: &str) -> Vec<LyricLine> {
     }
     if !lines.is_empty() {
         lines.sort_by_key(|line| line.start_ms);
+        lines.dedup_by(|a, b| a.start_ms == b.start_ms && a.text == b.text);
+        sanitize_lyric_lines(&mut lines);
         return lines;
     }
     parse_lrc(raw)
@@ -2011,8 +2029,12 @@ fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 words: Vec::new(),
             })
             .collect();
+        sanitize_lyric_lines(&mut plain);
+        return plain;
     }
     lines.sort_by_key(|line| line.start_ms);
+    lines.dedup_by(|a, b| a.start_ms == b.start_ms && a.text == b.text);
+    sanitize_lyric_lines(&mut lines);
     lines
 }
 
@@ -2876,6 +2898,26 @@ mod tests {
         assert_eq!(fallback[0].start_ms, 12_340);
         assert_eq!(fallback[0].text, "普通歌词一行");
         assert!(fallback[0].words.is_empty());
+
+        let repeated_empty_rich = "[0,2000]<0,500,0>暂<500,500,0>无<1000,500,0>歌<1500,500,0>词\n\
+                                   [2000,2000]<0,500,0>暂<500,500,0>无<1000,500,0>歌<1500,500,0>词";
+        assert!(
+            parse_soda_rich_lyrics(repeated_empty_rich).is_empty(),
+            "多行逐字暂无歌词应清空以回退单行静态提示"
+        );
+
+        let repeated_instrumental_rich =
+            "[0,2000]<0,500,0>纯<500,500,0>音<1000,500,0>乐<1500,500,0>，请欣赏\n\
+             [2000,2000]<0,500,0>纯<500,500,0>音<1000,500,0>乐<1500,500,0>，请欣赏";
+        let instrumental = parse_soda_rich_lyrics(repeated_instrumental_rich);
+        assert_eq!(instrumental.len(), 1);
+        assert_eq!(instrumental[0].text, "纯音乐，请欣赏");
+        assert!(instrumental[0].words.is_empty());
+        assert_eq!(instrumental[0].start_ms, 0);
+        assert_eq!(instrumental[0].duration_ms, 0);
+
+        let plain_empty = "暂无歌词\n暂无歌词\n暂无动态歌词";
+        assert!(parse_soda_rich_lyrics(plain_empty).is_empty());
     }
 
     #[test]

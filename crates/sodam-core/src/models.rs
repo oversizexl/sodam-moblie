@@ -498,7 +498,188 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     }
     lines.sort_by(|a, b| a.start_seconds.total_cmp(&b.start_seconds));
     lines.dedup_by(|a, b| a.start_seconds == b.start_seconds && a.text == b.text);
+    sanitize_lyric_lines(&mut lines);
     lines
+}
+
+/// 歌词行类型：区分真实歌词与“暂无歌词 / 纯音乐”等占位提示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LyricLineKind {
+    Normal,
+    EmptyPlaceholder,
+    InstrumentalNotice,
+}
+
+/// 可被统一清理占位行的歌词行抽象，供 `sodam-core` 与 `sodam-ffi` 复用同一套过滤规则。
+pub trait SanitizableLyricLine {
+    fn lyric_text(&self) -> &str;
+    fn strip_word_timeline(&mut self);
+    fn set_static_timing(&mut self);
+}
+
+impl SanitizableLyricLine for LyricLine {
+    fn lyric_text(&self) -> &str {
+        &self.text
+    }
+
+    fn strip_word_timeline(&mut self) {
+        self.words.clear();
+        self.has_word_timeline = false;
+    }
+
+    fn set_static_timing(&mut self) {
+        self.start_seconds = 0.0;
+        self.end_seconds = 0.0;
+    }
+}
+
+fn normalize_lyric_token(text: &str) -> String {
+    text.chars()
+        .filter(|&c| {
+            !c.is_whitespace()
+                && !matches!(
+                    c,
+                    ',' | '，'
+                        | '.'
+                        | '。'
+                        | '!'
+                        | '！'
+                        | '?'
+                        | '？'
+                        | ':'
+                        | '：'
+                        | ';'
+                        | '；'
+                        | '-'
+                        | '—'
+                        | '_'
+                        | '~'
+                        | '～'
+                        | '·'
+                        | '/'
+                        | '\\'
+                        | '|'
+                        | '['
+                        | ']'
+                        | '('
+                        | ')'
+                        | '（'
+                        | '）'
+                        | '【'
+                        | '】'
+                        | '《'
+                        | '》'
+                        | '"'
+                        | '\''
+                        | '“'
+                        | '”'
+                        | '‘'
+                        | '’'
+                        | '`'
+                        | '*'
+                        | '•'
+                )
+        })
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// 识别官方下发的“暂无歌词”及“纯音乐，请欣赏”等非歌词占位文案。
+pub fn classify_lyric_placeholder(text: &str) -> LyricLineKind {
+    let token = normalize_lyric_token(text);
+    if token.is_empty()
+        || matches!(
+            token.as_str(),
+            "暂无歌词"
+                | "暂无动态歌词"
+                | "暂无同步歌词"
+                | "暂无歌词请欣赏"
+                | "此歌曲暂无歌词"
+                | "该歌曲暂无歌词"
+                | "当前歌曲暂无歌词"
+                | "nolyrics"
+                | "nolyric"
+        )
+    {
+        return LyricLineKind::EmptyPlaceholder;
+    }
+    if matches!(
+        token.as_str(),
+        "纯音乐"
+            | "纯音乐请欣赏"
+            | "纯音乐请您欣赏"
+            | "纯音乐无歌词"
+            | "此歌曲为没有填词的纯音乐请您欣赏"
+            | "此歌曲为没有填词的纯音乐请欣赏"
+            | "此曲为纯音乐请欣赏"
+            | "该歌曲为纯音乐请欣赏"
+            | "puremusic"
+            | "instrumental"
+    ) {
+        return LyricLineKind::InstrumentalNotice;
+    }
+    LyricLineKind::Normal
+}
+
+/// 清理并折叠占位歌词：
+/// 1. 直接丢弃“暂无歌词”类占位行；
+/// 2. “纯音乐，请欣赏”类提示只保留一次，且清除逐字时间轴；
+/// 3. 若整份歌词仅由同一句纯音乐/暂无类占位文本重复多行组成，也统一折叠/清除。
+pub fn sanitize_lyric_lines<T: SanitizableLyricLine>(lines: &mut Vec<T>) {
+    lines.retain(|line| {
+        classify_lyric_placeholder(line.lyric_text()) != LyricLineKind::EmptyPlaceholder
+    });
+    if lines.is_empty() {
+        return;
+    }
+
+    let mut kept_instrumental = false;
+    lines.retain(|line| {
+        if classify_lyric_placeholder(line.lyric_text()) == LyricLineKind::InstrumentalNotice {
+            if kept_instrumental {
+                false
+            } else {
+                kept_instrumental = true;
+                true
+            }
+        } else {
+            true
+        }
+    });
+
+    for line in lines.iter_mut() {
+        if classify_lyric_placeholder(line.lyric_text()) == LyricLineKind::InstrumentalNotice {
+            line.strip_word_timeline();
+        }
+    }
+
+    if lines.len() == 1
+        && classify_lyric_placeholder(lines[0].lyric_text()) == LyricLineKind::InstrumentalNotice
+    {
+        lines[0].set_static_timing();
+        return;
+    }
+
+    if lines.len() >= 2 {
+        let first_token = normalize_lyric_token(lines[0].lyric_text());
+        let all_same = lines[1..]
+            .iter()
+            .all(|line| normalize_lyric_token(line.lyric_text()) == first_token);
+        if all_same
+            && (first_token.contains("暂无歌词")
+                || first_token.contains("nolyric")
+                || first_token.contains("纯音乐")
+                || first_token.contains("instrumental"))
+        {
+            if first_token.contains("暂无歌词") || first_token.contains("nolyric") {
+                lines.clear();
+            } else {
+                lines.truncate(1);
+                lines[0].strip_word_timeline();
+                lines[0].set_static_timing();
+            }
+        }
+    }
 }
 
 fn parse_lrc_time_tag(tag: &str) -> Option<f64> {
@@ -1022,5 +1203,21 @@ mod tests {
         assert_eq!(track.duration_label(), "03:56");
         track.duration_seconds = 0;
         assert_eq!(track.duration_label(), "--:--");
+    }
+
+    #[test]
+    fn parse_lrc_filters_repeated_empty_and_instrumental_placeholders() {
+        let raw = "[0,2500]<0,500,0>暂<500,500,0>无<1000,500,0>歌<1500,500,0>词\n\
+                   [2500,2500]<0,500,0>暂<500,500,0>无<1000,500,0>歌<1500,500,0>词\n\
+                   [00:08.00]暂无歌词。";
+        assert!(parse_lrc(raw).is_empty(), "重复的暂无歌词占位行应全部清空");
+
+        let instrumental = "[0,3000]<0,500,0>纯<500,500,0>音<1000,500,0>乐<1500,500,0>，请欣赏\n\
+                            [3000,3000]<0,500,0>纯<500,500,0>音<1000,500,0>乐<1500,500,0>，请欣赏";
+        let cleaned = parse_lrc(instrumental);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].text, "纯音乐，请欣赏");
+        assert!(!cleaned[0].has_word_timeline);
+        assert_eq!(cleaned[0].start_seconds, 0.0);
     }
 }
