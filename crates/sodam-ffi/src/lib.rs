@@ -716,6 +716,12 @@ fn extract_track_cover_from_json(track: &serde_json::Value) -> String {
     String::new()
 }
 
+#[derive(Default)]
+struct DiscoverSeenState {
+    exposure_ids: Vec<u64>,
+    playlist_ids: HashSet<String>,
+}
+
 #[derive(uniffi::Object)]
 pub struct SodaClient {
     soda: Arc<Soda>,
@@ -728,8 +734,8 @@ pub struct SodaClient {
     /// 推荐分页计数（同一场景连续取页时递增，切换场景归零）。
     recommend_counter: Mutex<u64>,
     last_recommend_key: Mutex<Option<(i64, String)>>,
-    /// 发现页已展示过的歌单卡片 id，用于向后端要下一批。
-    discover_seen: Mutex<Vec<String>>,
+    /// 发现页已曝光卡片与已展示歌单 id，用于向后端要下一批并去重。
+    discover_seen: Mutex<DiscoverSeenState>,
     /// 音频缓存上限（字节，0 = 不限制）。
     cache_limit: Mutex<u64>,
     /// 最近校验通过的用户 ID（applog 上报时携带）。
@@ -790,7 +796,7 @@ impl SodaClient {
             scenes_cache: Mutex::new(None),
             recommend_counter: Mutex::new(0),
             last_recommend_key: Mutex::new(None),
-            discover_seen: Mutex::new(Vec::new()),
+            discover_seen: Mutex::new(DiscoverSeenState::default()),
             cache_limit: Mutex::new(0),
             user_id: Mutex::new(String::new()),
             track_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -1047,59 +1053,40 @@ impl SodaClient {
                     .unwrap_or("推荐歌单")
                     .trim()
                     .to_string();
-                let mut playlists = Vec::new();
-                for item in block
+                let items = block
                     .get("inner_block")
                     .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(id) = item
-                        .get("inner_block_id")
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        if !id.trim().is_empty() {
-                            exposure.push(id.trim().to_string());
-                        }
-                    }
-                    let Some(playlist) = item
-                        .pointer("/entity/playlist")
-                        .or_else(|| item.pointer("/resources/0/entity/playlist"))
-                    else {
-                        continue;
-                    };
-                    let Some(summary) = playlist_summary_from_value(playlist) else {
-                        continue;
-                    };
-                    if !seen.insert(summary.id.clone()) {
-                        continue;
-                    }
-                    playlists.push(summary);
-                }
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let playlists =
+                    collect_discover_playlists_from_items(items, &mut exposure, &mut seen);
                 if !playlists.is_empty() {
                     groups.push(PlaylistGroup { title, playlists });
                 }
             }
         }
 
-        *self
-            .discover_seen
-            .lock()
-            .unwrap_or_else(|err| err.into_inner()) = exposure;
-
         if groups.is_empty() {
             let list = self.soda.get_recommend_playlists()?;
-            let playlists: Vec<PlaylistSummary> = list
-                .into_iter()
-                .map(|playlist| PlaylistSummary {
+            let mut playlists = Vec::new();
+            for playlist in list {
+                if playlist.id.is_empty() || !seen.insert(playlist.id.clone()) {
+                    continue;
+                }
+                if let Ok(pid) = playlist.id.parse::<u64>() {
+                    if !exposure.contains(&pid) {
+                        exposure.push(pid);
+                    }
+                }
+                playlists.push(PlaylistSummary {
                     id: playlist.id,
                     name: playlist.name,
                     cover: playlist.cover,
                     track_count: playlist.track_count,
                     creator: playlist.creator,
                     is_private: false,
-                })
-                .collect();
+                });
+            }
             if !playlists.is_empty() {
                 groups.push(PlaylistGroup {
                     title: "推荐歌单".to_string(),
@@ -1108,63 +1095,118 @@ impl SodaClient {
             }
         }
 
+        *self
+            .discover_seen
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = DiscoverSeenState {
+            exposure_ids: exposure,
+            playlist_ids: seen,
+        };
+
         Ok(groups)
     }
 
-    /// 发现页推荐歌单的下一批。首屏来自 `discover_playlists`，这里按已曝光卡片继续要。
+    /// 发现页推荐歌单的下一批。
+    ///
+    /// 先以数字版 `exposure_radio_list` 依次请求 `discover/mix`（`discover_playlist_mix` /
+    /// `discover_feed_playlist`）；若接口未吐出新歌单，则自动再拉一次 `fetch_discover` 并按
+    /// 已有歌单去重增量追加，避免按钮点击后数量停滞。
     pub fn discover_playlists_more(&self) -> Result<Vec<PlaylistSummary>, SodaError> {
-        let exposure: Vec<String> = self
-            .discover_seen
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .clone();
-        if exposure.is_empty() {
-            return Ok(Vec::new());
-        }
-        let body = serde_json::json!({
-            "block_type": "discover_playlist_mix",
-            "sub_channel_id": -2,
-            "exposure_radio_list": exposure,
-        });
-        let value = self.soda.fetch_discover_mix_body(&body)?;
-        let mut out = Vec::new();
-        let mut new_ids = Vec::new();
-        for item in value
-            .get("inner_block")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if let Some(id) = item
-                .get("inner_block_id")
-                .and_then(serde_json::Value::as_str)
-            {
-                if !id.trim().is_empty() {
-                    new_ids.push(id.trim().to_string());
-                }
-            }
-            let Some(playlist) = item
-                .pointer("/entity/playlist")
-                .or_else(|| item.pointer("/resources/0/entity/playlist"))
-            else {
-                continue;
-            };
-            if let Some(summary) = playlist_summary_from_value(playlist) {
-                out.push(summary);
-            }
-        }
-        if !new_ids.is_empty() {
-            let mut seen = self
+        let (mut exposure, mut known_ids) = {
+            let guard = self
                 .discover_seen
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            for id in new_ids {
-                if !seen.contains(&id) {
-                    seen.push(id);
+            (guard.exposure_ids.clone(), guard.playlist_ids.clone())
+        };
+
+        let mut last_err: Option<SodaError> = None;
+
+        if !exposure.is_empty() {
+            for block_type in ["discover_playlist_mix", "discover_feed_playlist"] {
+                let body = build_discover_more_body(block_type, &exposure);
+                match self.soda.fetch_discover_mix_body(&body) {
+                    Ok(value) => {
+                        let items = value
+                            .get("inner_block")
+                            .and_then(serde_json::Value::as_array)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        let fresh = collect_discover_playlists_from_items(
+                            items,
+                            &mut exposure,
+                            &mut known_ids,
+                        );
+                        if !fresh.is_empty() {
+                            let mut guard = self
+                                .discover_seen
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner());
+                            guard.exposure_ids = exposure;
+                            guard.playlist_ids = known_ids;
+                            return Ok(fresh);
+                        }
+                    }
+                    Err(err) => {
+                        let converted: SodaError = err.into();
+                        if matches!(converted, SodaError::Auth { .. }) {
+                            return Err(converted);
+                        }
+                        last_err = Some(converted);
+                    }
                 }
             }
         }
-        Ok(out)
+
+        // 若 discover/mix 未返回未曝光歌单，复用 fetch_discover 换批接口挑出不重复条目增量追加。
+        if let Ok(value) = self.soda.fetch_discover() {
+            let mut fresh = Vec::new();
+            for block in value
+                .get("blocks")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let block_type = block
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if block_type != "discover_feed_playlist" {
+                    continue;
+                }
+                let items = block
+                    .get("inner_block")
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                fresh.extend(collect_discover_playlists_from_items(
+                    items,
+                    &mut exposure,
+                    &mut known_ids,
+                ));
+            }
+            if !fresh.is_empty() {
+                let mut guard = self
+                    .discover_seen
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                guard.exposure_ids = exposure;
+                guard.playlist_ids = known_ids;
+                return Ok(fresh);
+            }
+        }
+
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+
+        let mut guard = self
+            .discover_seen
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        guard.exposure_ids = exposure;
+        guard.playlist_ids = known_ids;
+        Ok(Vec::new())
     }
 
     /// 我创建的歌单（需要登录态，自动按 `has_more` / `next_cursor` 拉取全部页）。
@@ -2589,14 +2631,78 @@ fn parse_music_wall_stats(value: &serde_json::Value) -> MusicWallStats {
     }
 }
 
+fn json_u64_id(value: Option<&serde_json::Value>) -> Option<u64> {
+    let value = value?;
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().filter(|&n| n >= 0).map(|n| n as u64))
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn build_discover_more_body(block_type: &str, exposure: &[u64]) -> serde_json::Value {
+    serde_json::json!({
+        "block_type": block_type,
+        "sub_channel_id": -2,
+        "exposure_radio_list": exposure,
+    })
+}
+
+fn collect_discover_playlists_from_items(
+    items: &[serde_json::Value],
+    exposure_out: &mut Vec<u64>,
+    seen_playlists: &mut HashSet<String>,
+) -> Vec<PlaylistSummary> {
+    let mut out = Vec::new();
+    for item in items {
+        let block_id = json_u64_id(item.get("inner_block_id"));
+        if let Some(id) = block_id {
+            if !exposure_out.contains(&id) {
+                exposure_out.push(id);
+            }
+        }
+
+        let mut candidates: Vec<&serde_json::Value> = Vec::new();
+        if let Some(playlist) = item.pointer("/entity/playlist") {
+            candidates.push(playlist);
+        }
+        if let Some(resources) = item.get("resources").and_then(serde_json::Value::as_array) {
+            for res in resources {
+                if let Some(playlist) = res.pointer("/entity/playlist") {
+                    candidates.push(playlist);
+                }
+            }
+        }
+
+        for playlist in candidates {
+            let Some(summary) = playlist_summary_from_value(playlist) else {
+                continue;
+            };
+            if block_id.is_none() {
+                if let Ok(pid) = summary.id.parse::<u64>() {
+                    if !exposure_out.contains(&pid) {
+                        exposure_out.push(pid);
+                    }
+                }
+            }
+            if seen_playlists.insert(summary.id.clone()) {
+                out.push(summary);
+            }
+        }
+    }
+    out
+}
+
 /// 发现流/推荐接口里的歌单 JSON → UI 记录。
 fn playlist_summary_from_value(playlist: &serde_json::Value) -> Option<PlaylistSummary> {
     let id = playlist
         .get("id")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                .or_else(|| v.as_i64().filter(|&n| n >= 0).map(|n| n.to_string()))
+        })
+        .unwrap_or_default();
     if id.is_empty() {
         return None;
     }
@@ -3027,5 +3133,35 @@ mod tests {
         let artist_songs = parse_artist_tracks_array(&paged);
         assert_eq!(artist_songs.len(), 1);
         assert_eq!(artist_songs[0].id, "a1");
+    }
+
+    #[test]
+    fn discover_more_builds_numeric_exposure_and_dedups_playlists() {
+        let body = build_discover_more_body("discover_playlist_mix", &[101, 202]);
+        assert_eq!(body["exposure_radio_list"], serde_json::json!([101, 202]));
+        assert_eq!(body["sub_channel_id"], -2);
+
+        let items = vec![
+            serde_json::json!({
+                "inner_block_id": "101",
+                "entity": { "playlist": { "id": "101", "title": "歌单A", "count_tracks": 12 } }
+            }),
+            serde_json::json!({
+                "inner_block_id": 202,
+                "resources": [
+                    { "entity": { "playlist": { "id": "101", "title": "重复A", "count_tracks": 12 } } },
+                    { "entity": { "playlist": { "id": 303, "public_title": "歌单B", "count_tracks": 25 } } }
+                ]
+            }),
+        ];
+        let mut exposure = Vec::new();
+        let mut seen = HashSet::new();
+        let parsed = collect_discover_playlists_from_items(&items, &mut exposure, &mut seen);
+        assert_eq!(exposure, vec![101, 202]);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "101");
+        assert_eq!(parsed[0].name, "歌单A");
+        assert_eq!(parsed[1].id, "303");
+        assert_eq!(parsed[1].name, "歌单B");
     }
 }
