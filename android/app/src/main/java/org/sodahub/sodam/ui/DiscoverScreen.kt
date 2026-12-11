@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -99,15 +100,21 @@ internal class DiscoverState {
     var recentError by mutableStateOf("")
     var wallStats by mutableStateOf<MusicWallStats?>(null)
     var recommendedLoaded by mutableStateOf(false)
+    var recommendedHasMore by mutableStateOf(true)
     var playlistsLoaded by mutableStateOf(false)
     var recentLoaded by mutableStateOf(false)
+    var recentCursor by mutableStateOf("")
+    var recentHasMore by mutableStateOf(false)
     var status by mutableStateOf("")
     var busy by mutableStateOf(false)
     var recommendedBusy by mutableStateOf(false)
+    var recommendedLoadingMore by mutableStateOf(false)
     var playlistsBusy by mutableStateOf(false)
     var recentBusy by mutableStateOf(false)
+    var recentLoadingMore by mutableStateOf(false)
 
-    val anyBusy: Boolean get() = busy || recommendedBusy || playlistsBusy || recentBusy
+    val anyBusy: Boolean
+        get() = busy || recommendedBusy || recommendedLoadingMore || playlistsBusy || recentBusy || recentLoadingMore
 
     /** 进过的歌单曲目缓存：第二次进入不再请求接口。 */
     val tracksCache = mutableMapOf<String, List<Track>>()
@@ -206,14 +213,52 @@ internal fun DiscoverScreen(
         state.status = "正在刷新推荐歌单…"
         scope.launch {
             try {
-                state.recommended = withContext(Dispatchers.IO) { client.discoverPlaylists() }
-                val total = state.recommended.sumOf { it.playlists.size }
+                val groups = withContext(Dispatchers.IO) { client.discoverPlaylists() }
+                state.recommended = groups
+                val total = groups.sumOf { it.playlists.size }
+                state.recommendedHasMore = total > 0
                 state.status = if (total == 0) "暂无推荐歌单" else "已刷新 $total 个推荐歌单"
                 state.recommendedLoaded = true
             } catch (e: SodaException) {
                 state.status = e.readable()
             } finally {
                 state.recommendedBusy = false
+            }
+        }
+    }
+
+    fun loadMoreRecommended() {
+        if (!sessionReady || state.recommendedBusy || state.recommendedLoadingMore || !state.recommendedHasMore) return
+        state.recommendedLoadingMore = true
+        scope.launch {
+            try {
+                val incoming = withContext(Dispatchers.IO) { client.discoverPlaylistsMore() }
+                val existingIds = state.recommended
+                    .flatMapTo(HashSet()) { group -> group.playlists.map { it.id } }
+                val fresh = incoming.filter { existingIds.add(it.id) }
+                if (fresh.isEmpty()) {
+                    state.recommendedHasMore = false
+                    state.status = "没有更多推荐歌单了"
+                } else {
+                    state.recommended = if (state.recommended.isEmpty()) {
+                        listOf(PlaylistGroup(title = "精选推荐", playlists = fresh))
+                    } else {
+                        val lastIndex = state.recommended.lastIndex
+                        state.recommended.mapIndexed { index, group ->
+                            if (index == lastIndex) {
+                                group.copy(playlists = group.playlists + fresh)
+                            } else {
+                                group
+                            }
+                        }
+                    }
+                    state.recommendedLoaded = true
+                    state.status = "已新增 ${fresh.size} 个推荐歌单"
+                }
+            } catch (e: SodaException) {
+                state.status = e.readable()
+            } finally {
+                state.recommendedLoadingMore = false
             }
         }
     }
@@ -225,12 +270,15 @@ internal fun DiscoverScreen(
         state.recentError = ""
         scope.launch {
             try {
-                val (recent, stats) = withContext(Dispatchers.IO) {
-                    val tracks = client.recentlyPlayed(40)
+                val (page, stats) = withContext(Dispatchers.IO) {
+                    val fetched = client.recentlyPlayedPage("", 50L)
                     val wall = runCatching { client.musicWallStats() }.getOrNull()
-                    tracks to wall
+                    fetched to wall
                 }
-                state.recentTracks = recent
+                val (merged, nextCursor, hasMore) = appendTracksPage(emptyList(), page, "")
+                state.recentTracks = merged
+                state.recentCursor = nextCursor
+                state.recentHasMore = hasMore
                 if (stats != null) {
                     state.wallStats = stats
                 }
@@ -242,6 +290,25 @@ internal fun DiscoverScreen(
                 if (force) state.status = msg
             } finally {
                 state.recentBusy = false
+            }
+        }
+    }
+
+    fun loadMoreRecent() {
+        if (!sessionReady || state.recentBusy || state.recentLoadingMore || !state.recentHasMore) return
+        val cursor = state.recentCursor
+        state.recentLoadingMore = true
+        scope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) { client.recentlyPlayedPage(cursor, 50L) }
+                val (merged, nextCursor, hasMore) = appendTracksPage(state.recentTracks, page, cursor)
+                state.recentTracks = merged
+                state.recentCursor = nextCursor
+                state.recentHasMore = hasMore
+            } catch (e: SodaException) {
+                state.status = e.readable()
+            } finally {
+                state.recentLoadingMore = false
             }
         }
     }
@@ -707,6 +774,9 @@ internal fun DiscoverScreen(
                     tracks = state.recentTracks,
                     loading = state.recentBusy && state.recentTracks.isEmpty(),
                     error = if (state.recentTracks.isEmpty()) state.recentError else "",
+                    hasMore = state.recentHasMore,
+                    loadingMore = state.recentLoadingMore,
+                    onLoadMore = { loadMoreRecent() },
                     currentTrackId = currentTrackId,
                     isPlaying = isPlaying,
                     subtitleOverride = recentSubtitle,
@@ -918,6 +988,32 @@ internal fun DiscoverScreen(
                                         }
                                     }
                                     Spacer(Modifier.height(16.dp))
+                                }
+                            }
+                            if (state.recommended.isNotEmpty() && (state.recommendedHasMore || state.recommendedLoadingMore)) {
+                                item(key = "rg-load-more") {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 12.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        TextButton(
+                                            enabled = !state.recommendedLoadingMore && !state.recommendedBusy,
+                                            onClick = { loadMoreRecommended() },
+                                        ) {
+                                            if (state.recommendedLoadingMore) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(14.dp),
+                                                    strokeWidth = 2.dp,
+                                                )
+                                                Spacer(Modifier.width(8.dp))
+                                                Text("正在加载更多推荐歌单…")
+                                            } else {
+                                                Text("加载更多推荐歌单")
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

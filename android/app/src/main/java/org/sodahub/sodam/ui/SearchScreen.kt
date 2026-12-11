@@ -76,9 +76,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -109,6 +112,8 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -124,6 +129,7 @@ import uniffi.sodam_ffi.SearchSuggestion
 import uniffi.sodam_ffi.SodaClient
 import uniffi.sodam_ffi.SodaException
 import uniffi.sodam_ffi.Track
+import uniffi.sodam_ffi.TracksPage
 
 /** 官方搜索页的五个范围（综合里的分组展示由界面自己汇总）。 */
 internal enum class SearchTab(val label: String) {
@@ -140,6 +146,9 @@ internal class SearchState {
     var query by mutableStateOf("")
     var submittedQuery by mutableStateOf("")
     var results by mutableStateOf<SearchResults?>(null)
+    var searchPage by mutableIntStateOf(1)
+    var searchHasMore by mutableStateOf(false)
+    var searchLoadingMore by mutableStateOf(false)
     var tab by mutableStateOf(SearchTab.All)
     var busy by mutableStateOf(false)
     var status by mutableStateOf("")
@@ -147,6 +156,9 @@ internal class SearchState {
     var detailTracks by mutableStateOf<List<Track>>(emptyList())
     var detailLoading by mutableStateOf(false)
     var detailError by mutableStateOf("")
+    var detailCursor by mutableStateOf("")
+    var detailHasMore by mutableStateOf(false)
+    var detailLoadingMore by mutableStateOf(false)
     var suggestions by mutableStateOf<List<SearchSuggestion>>(emptyList())
     var suggestLoading by mutableStateOf(false)
     var showSuggestions by mutableStateOf(false)
@@ -272,10 +284,16 @@ internal fun SearchScreen(
 
         state.busy = true
         state.status = ""
+        state.searchPage = 1
+        state.searchHasMore = false
+        state.searchLoadingMore = false
         scope.launch {
             try {
-                val found = withContext(Dispatchers.IO) { client.searchAll(targetQuery) }
+                val pageData = withContext(Dispatchers.IO) { client.searchAllPage(targetQuery, 1L) }
+                val found = pageData.results
                 state.results = found
+                state.searchPage = 1
+                state.searchHasMore = pageData.hasMore
                 resultListState.scrollToItem(0)
                 if (found.tracks.isEmpty() && found.artists.isEmpty() &&
                     found.albums.isEmpty() && found.playlists.isEmpty()
@@ -286,6 +304,41 @@ internal fun SearchScreen(
                 state.status = e.readable()
             } finally {
                 state.busy = false
+            }
+        }
+    }
+
+    fun loadMoreSearch() {
+        val keyword = state.submittedQuery.trim()
+        val existing = state.results ?: return
+        if (keyword.isEmpty() || state.busy || state.searchLoadingMore || !state.searchHasMore) return
+        val nextPage = state.searchPage + 1
+        state.searchLoadingMore = true
+        scope.launch {
+            try {
+                val pageData = withContext(Dispatchers.IO) {
+                    client.searchAllPage(keyword, nextPage.toLong())
+                }
+                if (state.submittedQuery.trim() != keyword) return@launch
+                val (nextTracks, addedTracks) = appendUniqueById(existing.tracks, pageData.results.tracks) { it.id }
+                val (nextPlaylists, addedPlaylists) = appendUniqueById(existing.playlists, pageData.results.playlists) { it.id }
+                val (nextArtists, addedArtists) = appendUniqueById(existing.artists, pageData.results.artists) { it.id }
+                val (nextAlbums, addedAlbums) = appendUniqueById(existing.albums, pageData.results.albums) { it.id }
+                val (nextTopArtists, _) = appendUniqueById(existing.topArtists, pageData.results.topArtists) { it.id }
+                val addedAny = (addedTracks + addedPlaylists + addedArtists + addedAlbums) > 0
+                state.results = SearchResults(
+                    topArtists = nextTopArtists,
+                    tracks = nextTracks,
+                    playlists = nextPlaylists,
+                    artists = nextArtists,
+                    albums = nextAlbums,
+                )
+                state.searchPage = nextPage
+                state.searchHasMore = pageData.hasMore && addedAny
+            } catch (e: SodaException) {
+                state.status = e.readable()
+            } finally {
+                state.searchLoadingMore = false
             }
         }
     }
@@ -342,19 +395,55 @@ internal fun SearchScreen(
         val target = state.detail ?: return@LaunchedEffect
         state.detailTracks = emptyList()
         state.detailError = ""
+        state.detailCursor = ""
+        state.detailHasMore = false
+        state.detailLoadingMore = false
         state.detailLoading = true
         try {
-            state.detailTracks = withContext(Dispatchers.IO) {
+            withContext(Dispatchers.IO) {
                 when (target) {
-                    is SearchDetail.Playlist -> client.playlistTracks(target.item.id)
-                    is SearchDetail.Album -> client.albumTracks(target.item.id)
-                    is SearchDetail.Artist -> client.artistTracks(target.item.id)
+                    is SearchDetail.Playlist -> {
+                        state.detailTracks = client.playlistTracks(target.item.id)
+                    }
+                    is SearchDetail.Album -> {
+                        state.detailTracks = client.albumTracks(target.item.id)
+                    }
+                    is SearchDetail.Artist -> {
+                        val page = client.artistTracksPage(target.item.id, "", 50L)
+                        val (merged, nextCursor, hasMore) = appendTracksPage(emptyList(), page, "")
+                        state.detailTracks = merged
+                        state.detailCursor = nextCursor
+                        state.detailHasMore = hasMore
+                    }
                 }
             }
         } catch (e: SodaException) {
             state.detailError = e.readable()
         } finally {
             state.detailLoading = false
+        }
+    }
+
+    fun loadMoreArtistTracks() {
+        val target = state.detail as? SearchDetail.Artist ?: return
+        if (state.detailLoading || state.detailLoadingMore || !state.detailHasMore) return
+        val cursor = state.detailCursor
+        state.detailLoadingMore = true
+        scope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) {
+                    client.artistTracksPage(target.item.id, cursor, 50L)
+                }
+                if ((state.detail as? SearchDetail.Artist)?.item?.id != target.item.id) return@launch
+                val (merged, nextCursor, hasMore) = appendTracksPage(state.detailTracks, page, cursor)
+                state.detailTracks = merged
+                state.detailCursor = nextCursor
+                state.detailHasMore = hasMore
+            } catch (e: SodaException) {
+                state.status = e.readable()
+            } finally {
+                state.detailLoadingMore = false
+            }
         }
     }
 
@@ -389,6 +478,13 @@ internal fun SearchScreen(
                 currentTrackId = currentTrackId,
                 isPlaying = isPlaying,
                 onAddTrackToPlaylist = onAddTrackToPlaylist,
+                hasMore = opened is SearchDetail.Artist && state.detailHasMore,
+                loadingMore = state.detailLoadingMore,
+                onLoadMore = if (opened is SearchDetail.Artist) {
+                    { loadMoreArtistTracks() }
+                } else {
+                    null
+                },
                 applySystemBars = false,
                 bottomInset = effectiveBottomInset,
             )
@@ -430,6 +526,9 @@ internal fun SearchScreen(
                             if (nextTrimmed.isEmpty()) {
                                 state.results = null
                                 state.submittedQuery = ""
+                                state.searchPage = 1
+                                state.searchHasMore = false
+                                state.searchLoadingMore = false
                                 state.suggestions = emptyList()
                                 state.suggestLoading = false
                                 state.showSuggestions = false
@@ -441,6 +540,9 @@ internal fun SearchScreen(
                             state.query = ""
                             state.submittedQuery = ""
                             state.results = null
+                            state.searchPage = 1
+                            state.searchHasMore = false
+                            state.searchLoadingMore = false
                             state.suggestions = emptyList()
                             state.suggestLoading = false
                             state.showSuggestions = false
@@ -522,6 +624,9 @@ internal fun SearchScreen(
                             found = state.results!!,
                             tab = state.tab,
                             busy = state.busy,
+                            hasMore = state.searchHasMore,
+                            loadingMore = state.searchLoadingMore,
+                            onLoadMore = { loadMoreSearch() },
                             listState = resultListState,
                             bottomInset = effectiveBottomInset,
                             currentTrackId = currentTrackId,
@@ -1340,6 +1445,9 @@ private fun SearchResultsContent(
     found: SearchResults,
     tab: SearchTab,
     busy: Boolean,
+    hasMore: Boolean,
+    loadingMore: Boolean,
+    onLoadMore: () -> Unit,
     listState: androidx.compose.foundation.lazy.LazyListState,
     bottomInset: Dp,
     currentTrackId: String?,
@@ -1354,6 +1462,19 @@ private fun SearchResultsContent(
     val topIds = remember(found) { found.topArtists.mapTo(HashSet()) { it.id } }
     val restArtists = remember(found) { found.artists.filter { it.id !in topIds } }
     val dividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+
+    LaunchedEffect(listState, tab, found, hasMore, loadingMore, busy) {
+        if (tab == SearchTab.All || !hasMore || loadingMore || busy) return@LaunchedEffect
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            total > 0 && last >= total - 4
+        }
+            .distinctUntilChanged()
+            .filter { it }
+            .collect { onLoadMore() }
+    }
 
     LazyColumn(
         state = listState,
@@ -1563,6 +1684,11 @@ private fun SearchResultsContent(
                         }
                     }
                 }
+            }
+        }
+        if (tab != SearchTab.All && loadingMore) {
+            item(key = "__search_loading_more") {
+                PaginationLoadingRow("正在加载更多结果…")
             }
         }
     }
@@ -2096,6 +2222,9 @@ internal fun SearchDetailPage(
     onAddTrackToPlaylist: ((Track) -> Unit)? = null,
     extraTrackMenuLabel: String? = null,
     onExtraTrackMenuAction: ((Track) -> Unit)? = null,
+    hasMore: Boolean = false,
+    loadingMore: Boolean = false,
+    onLoadMore: (() -> Unit)? = null,
     applySystemBars: Boolean = true,
     bottomInset: androidx.compose.ui.unit.Dp = 24.dp,
 ) {
@@ -2289,24 +2418,89 @@ internal fun SearchDetailPage(
                 modifier = Modifier.padding(vertical = 16.dp),
             )
             tracks.isEmpty() -> EmptyHint(emptyHint)
-            else -> LazyColumn(
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(bottom = bottomInset),
-            ) {
-                itemsIndexed(tracks, key = { _, track -> track.id }) { index, track ->
-                    TrackRow(
-                        track = track,
-                        enabled = true,
-                        index = index,
-                        isCurrent = track.id == currentTrackId,
-                        isPlaying = isPlaying,
-                        onAddToPlaylist = onAddTrackToPlaylist,
-                        extraMenuLabel = extraTrackMenuLabel,
-                        onExtraMenuAction = onExtraTrackMenuAction,
-                        onClick = { onPlay(index) },
-                    )
+            else -> {
+                val detailListState = rememberLazyListState()
+                LaunchedEffect(detailListState, tracks.size, hasMore, loadingMore, onLoadMore) {
+                    if (!hasMore || loadingMore || onLoadMore == null) return@LaunchedEffect
+                    snapshotFlow {
+                        val info = detailListState.layoutInfo
+                        val total = info.totalItemsCount
+                        val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+                        total > 0 && last >= total - 5
+                    }
+                        .distinctUntilChanged()
+                        .filter { it }
+                        .collect { onLoadMore() }
+                }
+                LazyColumn(
+                    state = detailListState,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(bottom = bottomInset),
+                ) {
+                    itemsIndexed(tracks, key = { _, track -> track.id }) { index, track ->
+                        TrackRow(
+                            track = track,
+                            enabled = true,
+                            index = index,
+                            isCurrent = track.id == currentTrackId,
+                            isPlaying = isPlaying,
+                            onAddToPlaylist = onAddTrackToPlaylist,
+                            extraMenuLabel = extraTrackMenuLabel,
+                            onExtraMenuAction = onExtraTrackMenuAction,
+                            onClick = { onPlay(index) },
+                        )
+                    }
+                    if (loadingMore) {
+                        item(key = "__detail_loading_more") {
+                            PaginationLoadingRow("正在加载更多曲目…")
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+internal fun <T> appendUniqueById(
+    existing: List<T>,
+    incoming: List<T>,
+    idSelector: (T) -> String,
+): Pair<List<T>, Int> {
+    if (incoming.isEmpty()) return existing to 0
+    val seen = existing.mapTo(HashSet(existing.size)) { idSelector(it) }
+    val fresh = incoming.filter { seen.add(idSelector(it)) }
+    return if (fresh.isEmpty()) existing to 0 else (existing + fresh) to fresh.size
+}
+
+internal fun appendTracksPage(
+    existing: List<Track>,
+    page: TracksPage,
+    currentCursor: String,
+): Triple<List<Track>, String, Boolean> {
+    val (merged, added) = appendUniqueById(existing, page.tracks) { it.id }
+    val nextCursor = page.nextCursor
+    val canContinue = page.hasMore && added > 0 && nextCursor.isNotEmpty() && nextCursor != currentCursor
+    return Triple(merged, nextCursor, canContinue)
+}
+
+@Composable
+private fun PaginationLoadingRow(message: String) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -2355,7 +2549,12 @@ internal fun TrackLinkDetailScreen(
     var tracks by remember(track.id, lookupAlbum) { mutableStateOf<List<Track>>(emptyList()) }
     var loading by remember(track.id, lookupAlbum) { mutableStateOf(true) }
     var error by remember(track.id, lookupAlbum) { mutableStateOf("") }
+    var matchedArtistId by remember(track.id, lookupAlbum) { mutableStateOf("") }
+    var nextCursor by remember(track.id, lookupAlbum) { mutableStateOf("") }
+    var hasMore by remember(track.id, lookupAlbum) { mutableStateOf(false) }
+    var loadingMore by remember(track.id, lookupAlbum) { mutableStateOf(false) }
     var toast by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(toast) {
         if (toast.isNotEmpty()) {
@@ -2404,8 +2603,12 @@ internal fun TrackLinkDetailScreen(
 
                 if (matched != null) {
                     detail = SearchDetail.Artist(matched)
-                    val list = withContext(Dispatchers.IO) { client.artistTracks(matched.id) }
-                    tracks = list
+                    matchedArtistId = matched.id
+                    val page = withContext(Dispatchers.IO) { client.artistTracksPage(matched.id, "", 50L) }
+                    val (merged, cursor, more) = appendTracksPage(emptyList(), page, "")
+                    tracks = merged
+                    nextCursor = cursor
+                    hasMore = more
                 } else {
                     error = "未能找到歌手「$primaryArtist」的主页信息"
                 }
@@ -2417,12 +2620,42 @@ internal fun TrackLinkDetailScreen(
         }
     }
 
+    fun loadMoreArtistTracks() {
+        val artistId = matchedArtistId
+        if (lookupAlbum || artistId.isEmpty() || loading || loadingMore || !hasMore) return
+        val cursor = nextCursor
+        loadingMore = true
+        scope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) {
+                    client.artistTracksPage(artistId, cursor, 50L)
+                }
+                if (matchedArtistId != artistId) return@launch
+                val (merged, next, more) = appendTracksPage(tracks, page, cursor)
+                tracks = merged
+                nextCursor = next
+                hasMore = more
+            } catch (e: SodaException) {
+                toast = e.readable()
+            } finally {
+                loadingMore = false
+            }
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         SearchDetailPage(
             detail = detail,
             tracks = tracks,
             loading = loading,
             error = error,
+            hasMore = !lookupAlbum && hasMore,
+            loadingMore = loadingMore,
+            onLoadMore = if (!lookupAlbum) {
+                { loadMoreArtistTracks() }
+            } else {
+                null
+            },
             onBack = onBack,
             onPlayAll = { if (tracks.isNotEmpty()) onPlay(tracks, 0) },
             onPlay = { index -> onPlay(tracks, index) },

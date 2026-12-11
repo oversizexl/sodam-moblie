@@ -174,7 +174,7 @@ pub struct AccountInfo {
     pub avatar: String,
 }
 
-#[derive(Debug, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct Track {
     pub id: String,
     pub name: String,
@@ -183,6 +183,14 @@ pub struct Track {
     pub duration: i64,
     pub cover: String,
     pub vip: bool,
+}
+
+/// 分页曲目列表（歌手歌曲、最近播放等共用）。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct TracksPage {
+    pub tracks: Vec<Track>,
+    pub next_cursor: String,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -217,7 +225,7 @@ pub struct AlbumSummary {
 }
 
 /// 综合搜索结果。四类结果来自同一次带签名的 PC 综合请求。
-#[derive(Debug, uniffi::Record)]
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct SearchResults {
     pub tracks: Vec<Track>,
     /// 官方的「你可能想搜」：综合结果最前面的相关音乐人。
@@ -225,6 +233,13 @@ pub struct SearchResults {
     pub artists: Vec<ArtistSummary>,
     pub albums: Vec<AlbumSummary>,
     pub playlists: Vec<PlaylistSummary>,
+}
+
+/// 综合搜索分页结果。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct SearchResultsPage {
+    pub results: SearchResults,
+    pub has_more: bool,
 }
 
 /// 搜索实时联想条目（来自官方 `/luna/pc/sug`）。
@@ -534,6 +549,8 @@ struct PcWebGroup {
     #[serde(default)]
     id: String,
     #[serde(default)]
+    has_more: Option<bool>,
+    #[serde(default)]
     data: Vec<PcWebItem>,
 }
 
@@ -831,9 +848,19 @@ impl SodaClient {
         Ok(self.remember(songs))
     }
 
-    /// 综合搜索：一次带签名的 PC 综合请求，同时返回歌曲 / 音乐人 / 专辑 / 歌单。
+    /// 综合搜索：一次带签名的 PC 综合请求，同时返回歌曲 / 音乐人 / 专辑 / 歌单（首屏第 1 页）。
     pub fn search_all(&self, keyword: String) -> Result<SearchResults, SodaError> {
-        let body = self.soda.fetch_search_all_body(&keyword, 1, 30)?;
+        Ok(self.search_all_page(keyword, 1)?.results)
+    }
+
+    /// 综合搜索分页：`page` 从 1 开始，返回本页四类结果与是否仍有更多结果。
+    pub fn search_all_page(
+        &self,
+        keyword: String,
+        page: i64,
+    ) -> Result<SearchResultsPage, SodaError> {
+        let page = page.max(1);
+        let body = self.soda.fetch_search_all_body(&keyword, page, 30)?;
         let response: PcWebSearchResponse =
             serde_json::from_slice(&body).map_err(|err| SodaError::Network {
                 reason: format!("搜索 JSON 解析失败: {err}"),
@@ -857,8 +884,16 @@ impl SodaClient {
         let mut album_ids = HashSet::new();
         let mut playlists = Vec::new();
         let mut playlist_ids = HashSet::new();
+        let mut saw_has_more_flag = false;
+        let mut any_group_has_more = false;
 
         for group in response.result_groups {
+            if let Some(flag) = group.has_more {
+                saw_has_more_flag = true;
+                if flag {
+                    any_group_has_more = true;
+                }
+            }
             // 官方综合页把最匹配的相关歌手放在 `top_results` 组，对应「你可能想搜」。
             let is_top = group.id == "top_results";
             for item in group.data {
@@ -920,12 +955,23 @@ impl SodaClient {
             }
         }
 
-        Ok(SearchResults {
-            tracks: self.remember(songs),
-            top_artists,
-            artists,
-            albums,
-            playlists,
+        let any_items =
+            !songs.is_empty() || !artists.is_empty() || !albums.is_empty() || !playlists.is_empty();
+        let has_more = if saw_has_more_flag {
+            any_group_has_more && any_items
+        } else {
+            any_items
+        };
+
+        Ok(SearchResultsPage {
+            results: SearchResults {
+                tracks: self.remember(songs),
+                top_artists,
+                artists,
+                albums,
+                playlists,
+            },
+            has_more,
         })
     }
 
@@ -1105,24 +1151,40 @@ impl SodaClient {
         Ok(out)
     }
 
-    /// 我创建的歌单（需要登录态）。
+    /// 我创建的歌单（需要登录态，自动按 `has_more` / `next_cursor` 拉取全部页）。
     pub fn my_playlists(&self) -> Result<Vec<PlaylistSummary>, SodaError> {
-        let page = self.soda.get_my_playlists("", 100)?;
-        Ok(page
-            .playlists
-            .into_iter()
-            .map(|playlist| {
+        let mut cursor = String::new();
+        let mut seen_cursors = HashSet::new();
+        let mut seen_ids = HashSet::new();
+        let mut out = Vec::new();
+
+        for _ in 0..20 {
+            let page = self.soda.get_my_playlists(&cursor, 100)?;
+            for playlist in page.playlists {
+                if playlist.id.is_empty() || !seen_ids.insert(playlist.id.clone()) {
+                    continue;
+                }
                 let is_private = playlist.extra_get("is_private") == Some("true");
-                PlaylistSummary {
+                out.push(PlaylistSummary {
                     id: playlist.id,
                     name: playlist.name,
                     cover: playlist.cover,
                     track_count: playlist.track_count,
                     creator: playlist.creator,
                     is_private,
-                }
-            })
-            .collect())
+                });
+            }
+            let next = page.next_cursor.trim().to_string();
+            if !page.has_more
+                || next.is_empty()
+                || next == cursor
+                || !seen_cursors.insert(next.clone())
+            {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(out)
     }
 
     /// 歌单内的曲目。
@@ -1204,12 +1266,33 @@ impl SodaClient {
         ensure_playlist_write_ok(&resp)
     }
 
-    /// 读取账号云端最近播放曲目。
+    /// 读取账号云端最近播放曲目（首页/单页快捷入口）。
     pub fn recently_played(&self, count: i64) -> Result<Vec<Track>, SodaError> {
-        let value = self.soda.recently_played_media("", count, "track", "")?;
+        Ok(self.recently_played_page(String::new(), count)?.tracks)
+    }
+
+    /// 分页读取账号云端最近播放曲目。
+    pub fn recently_played_page(
+        &self,
+        cursor: String,
+        count: i64,
+    ) -> Result<TracksPage, SodaError> {
+        let trimmed_cursor = cursor.trim().to_string();
+        let value = self
+            .soda
+            .recently_played_media(&trimmed_cursor, count, "track", "")?;
         check_api_status_code(&value)?;
         let songs = parse_recently_played_songs(&value);
-        Ok(self.remember(songs))
+        let (next_cursor, raw_has_more) = extract_pagination_meta(&value);
+        let has_more = raw_has_more
+            && !songs.is_empty()
+            && !next_cursor.is_empty()
+            && next_cursor != trimmed_cursor;
+        Ok(TracksPage {
+            tracks: self.remember(songs),
+            next_cursor,
+            has_more,
+        })
     }
 
     /// 诊断最近播放接口返回结构（脱敏，只返回字段名、状态码、列表长度与解析结果数量）。
@@ -1315,9 +1398,18 @@ impl SodaClient {
         Ok(self.remember(songs))
     }
 
-    /// 音乐人的热歌。libresoda 只给原始 JSON，这里按 `tracks` 数组解析。
-    pub fn artist_tracks(&self, artist_id: String) -> Result<Vec<Track>, SodaError> {
-        let value = self.soda.list_artist_tracks(&artist_id, "", 50)?;
+    /// 分页获取音乐人歌曲。
+    pub fn artist_tracks_page(
+        &self,
+        artist_id: String,
+        cursor: String,
+        count: i64,
+    ) -> Result<TracksPage, SodaError> {
+        let trimmed_cursor = cursor.trim().to_string();
+        let page_size = if count <= 0 { 100 } else { count.min(100) };
+        let value = self
+            .soda
+            .list_artist_tracks(&artist_id, &trimmed_cursor, page_size)?;
         let status_code = value
             .get("status_code")
             .and_then(serde_json::Value::as_i64)
@@ -1329,21 +1421,42 @@ impl SodaClient {
                 .unwrap_or("unknown error");
             return Err(libresoda::SodaError::api(status_code, msg).into());
         }
-        let songs = value
-            .get("tracks")
-            .and_then(serde_json::Value::as_array)
-            .map(|tracks| {
-                tracks
-                    .iter()
-                    .filter_map(|track| {
-                        serde_json::from_value::<libresoda::soda::types::Track>(track.clone()).ok()
-                    })
-                    .filter(|track| !track.id.is_empty())
-                    .map(|track| build_song_from_track(&track))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        Ok(self.remember(songs))
+        let songs = parse_artist_tracks_array(&value);
+        let (next_cursor, raw_has_more) = extract_pagination_meta(&value);
+        let has_more = raw_has_more
+            && !songs.is_empty()
+            && !next_cursor.is_empty()
+            && next_cursor != trimmed_cursor;
+        Ok(TracksPage {
+            tracks: self.remember(songs),
+            next_cursor,
+            has_more,
+        })
+    }
+
+    /// 音乐人的全部歌曲（自动按 `has_more` / `next_cursor` 分页拉取，最多 20 页）。
+    pub fn artist_tracks(&self, artist_id: String) -> Result<Vec<Track>, SodaError> {
+        let mut cursor = String::new();
+        let mut seen_cursors = HashSet::new();
+        let mut seen_ids = HashSet::new();
+        let mut all = Vec::new();
+        for _ in 0..20 {
+            let page = self.artist_tracks_page(artist_id.clone(), cursor.clone(), 100)?;
+            for track in page.tracks {
+                if seen_ids.insert(track.id.clone()) {
+                    all.push(track);
+                }
+            }
+            if !page.has_more
+                || page.next_cursor.is_empty()
+                || page.next_cursor == cursor
+                || !seen_cursors.insert(page.next_cursor.clone())
+            {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        Ok(all)
     }
 
     /// 听歌模式（场景模式）列表。首次成功后缓存，后续打开直接返回。
@@ -1887,7 +2000,7 @@ fn parse_lrc(raw: &str) -> Vec<LyricLine> {
         }
     }
     if lines.is_empty() {
-        return raw
+        let mut plain: Vec<LyricLine> = raw
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty())
@@ -2256,6 +2369,38 @@ fn extract_songs_from_recent_array(items: &[serde_json::Value]) -> Vec<Song> {
         }
     }
     out
+}
+
+fn extract_pagination_meta(value: &serde_json::Value) -> (String, bool) {
+    let next_cursor = value
+        .get("next_cursor")
+        .or_else(|| value.pointer("/data/next_cursor"))
+        .and_then(|v| {
+            v.as_str()
+                .map(|s| s.trim().to_string())
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .unwrap_or_default();
+    let has_more = value
+        .get("has_more")
+        .or_else(|| value.pointer("/data/has_more"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    (next_cursor, has_more)
+}
+
+fn parse_artist_tracks_array(value: &serde_json::Value) -> Vec<Song> {
+    value
+        .get("tracks")
+        .or_else(|| value.pointer("/data/tracks"))
+        .and_then(serde_json::Value::as_array)
+        .map(|tracks| {
+            tracks
+                .iter()
+                .filter_map(try_parse_track_candidate)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
 }
 
 fn scan_arrays_for_recent_songs(value: &serde_json::Value, depth: usize) -> Vec<Song> {
@@ -2821,5 +2966,24 @@ mod tests {
         let stats = parse_music_wall_stats(&wall);
         assert_eq!(stats.total_seconds, 18240);
         assert_eq!(stats.week_seconds, 3600);
+
+        let paged = serde_json::json!({
+            "has_more": true,
+            "next_cursor": "cursor-50",
+            "tracks": [
+                {
+                    "id": "a1",
+                    "name": "以父之名",
+                    "duration": 342000,
+                    "artists": [{ "name": "周杰伦" }]
+                }
+            ]
+        });
+        let (next, more) = extract_pagination_meta(&paged);
+        assert_eq!(next, "cursor-50");
+        assert!(more);
+        let artist_songs = parse_artist_tracks_array(&paged);
+        assert_eq!(artist_songs.len(), 1);
+        assert_eq!(artist_songs[0].id, "a1");
     }
 }
