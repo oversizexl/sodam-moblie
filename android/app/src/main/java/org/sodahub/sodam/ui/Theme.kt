@@ -202,10 +202,10 @@ private fun parseSeed(hex: String): Color {
     return if (clean.length == 6 && value != null) Color(0xFF000000 or value) else DefaultSeed
 }
 
-private fun Color.adjustHsv(
-    hueShift: Float,
-    saturationScale: Float,
-    valueScale: Float,
+internal fun Color.adjustHsv(
+    hueShift: Float = 0f,
+    saturationScale: Float = 1f,
+    valueScale: Float = 1f,
 ): Color {
     val hsv = FloatArray(3)
     android.graphics.Color.colorToHSV(toArgb(), hsv)

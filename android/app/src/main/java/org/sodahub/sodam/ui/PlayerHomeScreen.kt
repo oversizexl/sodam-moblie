@@ -1169,9 +1169,22 @@ internal fun AmbientCoverBackdrop(
     val strength = intensity.coerceIn(0f, 1f)
     val isLightSurface = surface.luminance() >= 0.5f
     val coverIsDark = (topTone.luminance() * 0.5f + bottomTone.luminance() * 0.5f) < 0.42f
-    val topOverlayAlpha = if (isLightSurface && coverIsDark && strength > 0.1f) 0.36f else 0.26f
-    val midOverlayAlpha = if (isLightSurface && coverIsDark && strength > 0.1f) 0.54f else 0.44f
-    val botOverlayAlpha = if (isLightSurface && coverIsDark && strength > 0.1f) 0.66f else 0.60f
+    val blurAlpha = strength * (if (isLightSurface) 0.34f else 0.50f)
+    val topOverlayAlpha = if (isLightSurface) {
+        if (coverIsDark && strength > 0.1f) 0.54f else 0.46f
+    } else {
+        0.26f
+    }
+    val midOverlayAlpha = if (isLightSurface) {
+        if (coverIsDark && strength > 0.1f) 0.68f else 0.58f
+    } else {
+        0.44f
+    }
+    val botOverlayAlpha = if (isLightSurface) {
+        if (coverIsDark && strength > 0.1f) 0.76f else 0.68f
+    } else {
+        0.60f
+    }
 
     Box(Modifier.fillMaxSize().background(surface)) {
         if (strength > 0.01f) {
@@ -1206,7 +1219,7 @@ internal fun AmbientCoverBackdrop(
                         modifier = Modifier
                             .fillMaxSize()
                             .blur(85.dp)
-                            .alpha(strength * 0.50f),
+                            .alpha(blurAlpha),
                     )
                 }
             }
@@ -1830,8 +1843,13 @@ private fun rememberLyricPalette(
             val isLight = surface.luminance() >= 0.5f
             val coverAvg = lerp(animTop, animBot, 0.5f)
             val coverIsDark = coverAvg.luminance() < 0.42f
-            val midOverlayAlpha = if (isLight && coverIsDark && strength > 0.1f) 0.54f else 0.44f
-            val underGlow = lerp(surface, coverAvg, (strength * 0.52f).coerceIn(0f, 0.85f))
+            val midOverlayAlpha = if (isLight) {
+                if (coverIsDark && strength > 0.1f) 0.68f else 0.58f
+            } else {
+                0.44f
+            }
+            val glowFactor = if (isLight) 0.42f else 0.52f
+            val underGlow = lerp(surface, coverAvg, (strength * glowFactor).coerceIn(0f, 0.85f))
             lerp(underGlow, surface, midOverlayAlpha)
         }
     }
@@ -1841,49 +1859,65 @@ private fun rememberLyricPalette(
     val minCh = minOf(primary.red, primary.green, primary.blue)
     val isLowSaturation = (maxCh - minCh) < 0.14f
 
-    // 1. 未激活歌词：基于高对比前景色 + 半透明甜点区间，必要时补足最低可读对比度
-    val unlitBase = if (isDarkBg) Color.White else Color(0xFF141619)
+    // 1. 未激活歌词：深底用半透明白，浅底用净透冷灰并收敛最大透明度以与高亮彩字拉开明暗阶差
+    val unlitBase = if (isDarkBg) Color.White else Color(0xFF20252C)
     val targetAlpha = when {
         isDarkBg && isLowSaturation -> 0.34f
         isDarkBg -> 0.44f
-        isLowSaturation -> 0.32f
-        else -> 0.42f
+        isLowSaturation -> 0.34f
+        else -> 0.38f
     }
-    val minContrast = if (isDarkBg) 2.5f else 2.7f
+    val minContrast = if (isDarkBg) 2.5f else 2.45f
+    val maxAlpha = if (isDarkBg) 0.64f else 0.54f
     var resolvedAlpha = targetAlpha
-    while (resolvedAlpha < 0.64f) {
+    while (resolvedAlpha < maxAlpha) {
         val composited = lerp(approxBg, unlitBase, resolvedAlpha)
         if (wcagContrastRatio(composited, approxBg) >= minContrast) break
         resolvedAlpha += 0.04f
     }
-    val unlitColor = unlitBase.copy(alpha = resolvedAlpha.coerceAtMost(0.64f))
+    val unlitColor = unlitBase.copy(alpha = resolvedAlpha.coerceAtMost(maxAlpha))
 
-    // 2. 已激活高亮歌词：保住主题色相，并与估算底色保持 >= 3.8:1 的清晰对比度，防止同色撞背景
-    val contrastAnchor = if (isDarkBg) Color.White else Color(0xFF0E1014)
-    var litColor = if (isLowSaturation) {
-        lerp(primary, contrastAnchor, if (isDarkBg) 0.75f else 0.65f)
-    } else {
-        primary
+    // 2. 已激活高亮歌词：
+    //    - 浅底优先在 HSV 空间降明度提饱和度，保留主题鲜明色相，不直接向纯黑混出脏灰；
+    //    - 仅在低饱和单色主题或极端撞色情况下，才回落到高对比锚点色。
+    val contrastAnchor = if (isDarkBg) Color.White else Color(0xFF14181F)
+    val minLitContrast = if (isDarkBg) 3.8f else 4.5f
+    var litColor = when {
+        isLowSaturation -> lerp(primary, contrastAnchor, if (isDarkBg) 0.75f else 0.82f)
+        !isDarkBg && wcagContrastRatio(primary, approxBg) < minLitContrast -> {
+            var tuned = primary
+            var scale = 0.90f
+            while (scale >= 0.26f) {
+                val candidate = primary.adjustHsv(
+                    saturationScale = 1.18f,
+                    valueScale = scale,
+                )
+                tuned = candidate
+                if (wcagContrastRatio(candidate, approxBg) >= minLitContrast) break
+                scale -= 0.08f
+            }
+            tuned
+        }
+        else -> primary
     }
-    if (wcagContrastRatio(litColor, approxBg) < 3.8f) {
+    if (wcagContrastRatio(litColor, approxBg) < minLitContrast) {
         var step = 0.15f
         while (step <= 1.0f) {
             val candidate = lerp(litColor, contrastAnchor, step)
-            if (wcagContrastRatio(candidate, approxBg) >= 3.8f) {
+            if (wcagContrastRatio(candidate, approxBg) >= minLitContrast) {
                 litColor = candidate
                 break
             }
             step += 0.15f
         }
-        if (wcagContrastRatio(litColor, approxBg) < 3.8f) {
+        if (wcagContrastRatio(litColor, approxBg) < minLitContrast) {
             litColor = contrastAnchor
         }
     }
 
-    // 3. 动态氛围开启时叠加轻微反向文字阴影，抑制封面亮暗斑块穿透文字边缘
-    val textShadow = if (strength > 0.05f) {
-        val shadowBase = if (isDarkBg) Color.Black.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.28f)
-        Shadow(color = shadowBase, offset = Offset.Zero, blurRadius = shadowBlurPx)
+    // 3. 仅在深色氛围背景下叠加轻微暗影压边；浅色底加白色阴影易产生糊边，保持零阴影以保证锐利清晰
+    val textShadow = if (isDarkBg && strength > 0.05f) {
+        Shadow(color = Color.Black.copy(alpha = 0.22f), offset = Offset.Zero, blurRadius = shadowBlurPx)
     } else {
         Shadow.None
     }

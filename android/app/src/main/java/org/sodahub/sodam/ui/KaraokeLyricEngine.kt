@@ -287,7 +287,8 @@ internal fun KaraokeSweepLineCanvas(
             val topLeft = Offset(token.x, token.y)
 
             when {
-                posMs <= token.word.startMs && token.preOverlapPx <= 0f -> {
+                // 未到达本字起始时间前一律走纯静态单色路径，防止同句后续未唱字提前进渐变分支引起闪烁。
+                posMs <= token.word.startMs -> {
                     drawText(
                         textLayoutResult = token.layout,
                         color = unlitColor,
