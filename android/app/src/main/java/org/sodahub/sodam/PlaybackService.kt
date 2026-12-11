@@ -409,18 +409,14 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun playAt(index: Int, forceBvid: String? = null, autoSkipCount: Int = 0) {
-        if (forceBvid == null && autoSkipCount == 0 && PlaybackHub.loading) return
         val track = PlaybackHub.queue.getOrNull(index) ?: return
         val client = PlaybackHub.client ?: return
         // 若正在播电台，立即切回音乐会话并清空电台状态及后台重连/档期定时器。
         cancelRadioTimers()
         radioRetryCount = 0
         PlaybackHub.clearRadioSession()
-        // 首次未选中任何曲目时立即落定当前下标，避免解析期间或异常时死卡在 -1 且引导层无法触发。
-        if (PlaybackHub.index < 0) {
-            PlaybackHub.index = index
-        }
-        // 先置加载态：旧歌继续播、旧信息继续显示，等解析完成才切换。
+        // 立即落定目标下标并置为加载态，支持连续快速切歌；旧的异步取流任务由 generation 递增自动作废。
+        PlaybackHub.index = index
         PlaybackHub.loading = true
         PlaybackHub.preview = false
         // 作废在途的下一首解析，避免它落到新的播放列表里。
@@ -548,7 +544,6 @@ class PlaybackService : MediaSessionService() {
             playRadioAt(next)
             return
         }
-        if (PlaybackHub.loading) return
         // 下一首已经预解析在播放列表里：直接过渡，不再走下载。
         if (player.hasNextMediaItem()) {
             player.seekToNextMediaItem()
@@ -567,7 +562,6 @@ class PlaybackService : MediaSessionService() {
             playRadioAt(prev)
             return
         }
-        if (PlaybackHub.loading) return
         // 上一首就是切歌。以前这里有个「播放超过 3 秒先回到开头」的分支，
         // 结果无论点几次都只回到本曲开头，永远切不到上一首。
         val previous = PlaybackHub.previousIndex(PlaybackHub.index)

@@ -114,12 +114,14 @@ import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
@@ -646,6 +648,8 @@ internal fun PlayerHomeScreen(
                 BottomControls(
                     positionMs = positionMs,
                     durationMs = durationMs,
+                    loading = loading,
+                    fallbackDurationMs = (activeTrack?.duration ?: 0L) * 1000L,
                     isPlaying = isPlaying,
                     playButtonStyle = playButtonStyle,
                     onToggle = onToggle,
@@ -1287,6 +1291,8 @@ private fun SceneCardRow(
 private fun BottomControls(
     positionMs: State<Long>,
     durationMs: State<Long>,
+    loading: Boolean = false,
+    fallbackDurationMs: Long = 0L,
     isPlaying: Boolean,
     playButtonStyle: PlayButtonStyle,
     onToggle: () -> Unit,
@@ -1295,8 +1301,13 @@ private fun BottomControls(
     onOpenScenes: () -> Unit,
     enabled: Boolean,
 ) {
-    val position = positionMs.value
-    val duration = durationMs.value
+    val position = if (loading) 0L else positionMs.value
+    val rawDuration = durationMs.value
+    val duration = if (loading) {
+        if (fallbackDurationMs > 0L) fallbackDurationMs else rawDuration
+    } else {
+        rawDuration
+    }
     val progress = if (duration > 0L) (position.toFloat() / duration.toFloat()).coerceIn(0f, 1f) else 0f
     Column(
         modifier = Modifier
@@ -1385,11 +1396,16 @@ internal fun FluidSeekBar(
     positionMs: Long,
     durationMs: Long,
     enabled: Boolean,
+    loading: Boolean = false,
     onSeek: (Long) -> Unit,
 ) {
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
     var widthPx by remember { mutableStateOf(1) }
+
+    LaunchedEffect(loading) {
+        if (loading) dragging = false
+    }
 
     val realFraction = if (durationMs > 0L) {
         (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
@@ -1398,6 +1414,21 @@ internal fun FluidSeekBar(
     }
     val shownFraction = if (dragging) dragFraction else realFraction
     val shownPosition = if (dragging) (dragFraction * durationMs).toLong() else positionMs
+
+    val bufferingPhase = if (loading) {
+        val transition = rememberInfiniteTransition(label = "seek_buffering")
+        transition.animateFloat(
+            initialValue = -0.35f,
+            targetValue = 1.35f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1150),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "seek_buffering_phase",
+        ).value
+    } else {
+        0f
+    }
 
     val trackHeight by animateDpAsState(
         targetValue = if (dragging) 7.dp else 3.5.dp,
@@ -1429,15 +1460,15 @@ internal fun FluidSeekBar(
                 .fillMaxWidth()
                 .height(32.dp)
                 .onSizeChanged { widthPx = it.width.coerceAtLeast(1) }
-                .pointerInput(enabled, durationMs) {
-                    if (!enabled) return@pointerInput
+                .pointerInput(enabled, loading, durationMs) {
+                    if (!enabled || loading) return@pointerInput
                     detectTapGestures { offset ->
                         val frac = (offset.x / widthPx).coerceIn(0f, 1f)
                         onSeek((frac * durationMs).toLong())
                     }
                 }
-                .pointerInput(enabled, durationMs) {
-                    if (!enabled) return@pointerInput
+                .pointerInput(enabled, loading, durationMs) {
+                    if (!enabled || loading) return@pointerInput
                     detectHorizontalDragGestures(
                         onDragStart = { offset ->
                             dragging = true
@@ -1470,33 +1501,58 @@ internal fun FluidSeekBar(
                     cornerRadius = corner,
                 )
 
-                val activeW = (size.width * animatedFraction).coerceIn(0f, size.width)
-                if (activeW > 0f) {
-                    drawRoundRect(
-                        color = primary,
-                        topLeft = Offset(0f, cy - trackH / 2f),
-                        size = Size(activeW, trackH),
-                        cornerRadius = corner,
-                    )
-                }
+                if (loading) {
+                    // 切歌解析/缓冲期间展示不定进度扫光条，直观反馈正在加载目标曲目。
+                    val segW = (size.width * 0.34f).coerceAtLeast(28.dp.toPx())
+                    val segStart = size.width * bufferingPhase - segW / 2f
+                    val segEnd = segStart + segW
+                    val clippedStart = segStart.coerceIn(0f, size.width)
+                    val clippedEnd = segEnd.coerceIn(0f, size.width)
+                    if (clippedEnd > clippedStart) {
+                        drawRoundRect(
+                            brush = Brush.horizontalGradient(
+                                colors = listOf(
+                                    primary.copy(alpha = 0.08f),
+                                    primary.copy(alpha = 0.88f),
+                                    primary.copy(alpha = 0.08f),
+                                ),
+                                startX = segStart,
+                                endX = segEnd,
+                            ),
+                            topLeft = Offset(clippedStart, cy - trackH / 2f),
+                            size = Size(clippedEnd - clippedStart, trackH),
+                            cornerRadius = corner,
+                        )
+                    }
+                } else {
+                    val activeW = (size.width * animatedFraction).coerceIn(0f, size.width)
+                    if (activeW > 0f) {
+                        drawRoundRect(
+                            color = primary,
+                            topLeft = Offset(0f, cy - trackH / 2f),
+                            size = Size(activeW, trackH),
+                            cornerRadius = corner,
+                        )
+                    }
 
-                val cx = activeW
-                if (haloRadius.toPx() > 0f) {
+                    val cx = activeW
+                    if (haloRadius.toPx() > 0f) {
+                        drawCircle(
+                            color = primary.copy(alpha = 0.24f),
+                            radius = haloRadius.toPx(),
+                            center = Offset(cx, cy),
+                        )
+                    }
+
                     drawCircle(
-                        color = primary.copy(alpha = 0.24f),
-                        radius = haloRadius.toPx(),
+                        color = Color.White,
+                        radius = thumbRadius.toPx(),
                         center = Offset(cx, cy),
                     )
                 }
-
-                drawCircle(
-                    color = Color.White,
-                    radius = thumbRadius.toPx(),
-                    center = Offset(cx, cy),
-                )
             }
 
-            if (dragging && durationMs > 0L) {
+            if (dragging && !loading && durationMs > 0L) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
@@ -1920,6 +1976,27 @@ private fun FullLyricsPane(
                                     userScrollEpoch++
                                 }
                                 return Offset.Zero
+                            }
+
+                            override fun onPostScroll(
+                                consumed: Offset,
+                                available: Offset,
+                                source: NestedScrollSource,
+                            ): Offset {
+                                // 歌词滚动到顶/底后吞掉剩余竖直手势，避免溢出到外层 VerticalPager 误触切歌，
+                                // 同时保留 available.x 不受影响，确保可随时横向滑回封面页。
+                                return if (source == NestedScrollSource.UserInput) {
+                                    Offset(0f, available.y)
+                                } else {
+                                    Offset.Zero
+                                }
+                            }
+
+                            override suspend fun onPostFling(
+                                consumed: Velocity,
+                                available: Velocity,
+                            ): Velocity {
+                                return Velocity(0f, available.y)
                             }
                         }
                     }
