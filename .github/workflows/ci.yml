@@ -25,6 +25,10 @@ jobs:
         with:
           components: clippy,rustfmt
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-check
+
       - name: Format
         run: cargo fmt --all -- --check
 
@@ -49,6 +53,15 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-ffi-debug
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
