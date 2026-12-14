@@ -18,6 +18,7 @@ pub mod models;
 #[cfg(feature = "desktop-audio")]
 pub mod play_report;
 pub mod playback_trace;
+pub mod playlist_import;
 pub mod preferences;
 pub mod prefetch;
 pub mod quality;
