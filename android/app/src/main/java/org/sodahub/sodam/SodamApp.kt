@@ -113,6 +113,7 @@ import org.sodahub.sodam.ui.LyricsCache
 import org.sodahub.sodam.ui.isSessionExpiredError
 import org.sodahub.sodam.ui.PlayerBar
 import org.sodahub.sodam.ui.PlayerHomeScreen
+import org.sodahub.sodam.ui.PlaylistImportEvent
 import org.sodahub.sodam.ui.RadioPlayerBar
 import org.sodahub.sodam.ui.RadioPlayerScreen
 import org.sodahub.sodam.ui.RadioProgram
@@ -966,6 +967,7 @@ fun SodamApp(
                 hasSession = false
                 LikedTracks.attach(null)
                 // 重置发现页“已加载”标记，重新登录后能再次拉取。
+                discoverState.importState.reset()
                 discoverState.recommendedLoaded = false
                 discoverState.playlistsLoaded = false
                 discoverState.recentLoaded = false
@@ -982,6 +984,24 @@ fun SodamApp(
                 RootTab.Search -> searchState.status = message
                 RootTab.Discover -> discoverState.status = message
                 RootTab.Settings, RootTab.Debug -> homeStatus = message
+            }
+        }
+
+        // 监听后台歌单导入事件：即使切去首页/搜索听歌也能实时刷新“我的歌单”并展示反馈提示。
+        LaunchedEffect(discoverState.importState, client) {
+            discoverState.importState.events.collect { event ->
+                when (event) {
+                    is PlaylistImportEvent.Notice -> reportPlaylistFeedback(event.message)
+                    PlaylistImportEvent.RefreshPlaylists -> {
+                        discoverState.tracksCache.clear()
+                        val active = client ?: return@collect
+                        runCatching { withContext(Dispatchers.IO) { active.myPlaylists() } }
+                            .onSuccess { list ->
+                                discoverState.playlists = list
+                                discoverState.playlistsLoaded = true
+                            }
+                    }
+                }
             }
         }
 

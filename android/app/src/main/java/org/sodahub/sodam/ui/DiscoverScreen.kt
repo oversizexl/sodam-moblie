@@ -6,6 +6,7 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Refresh
@@ -36,6 +39,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -81,6 +85,7 @@ internal sealed interface DiscoverPage {
     data object Root : DiscoverPage
     data object LocalDownloads : DiscoverPage
     data object RecentlyPlayed : DiscoverPage
+    data object ImportPlaylist : DiscoverPage
     data class Tracks(
         val playlist: PlaylistSummary,
         val tracks: List<Track>,
@@ -118,6 +123,9 @@ internal class DiscoverState {
 
     /** 进过的歌单曲目缓存：第二次进入不再请求接口。 */
     val tracksCache = mutableMapOf<String, List<Track>>()
+
+    /** 导入歌单二级页持久状态（切歌/切 Tab 后不丢失已解析匹配进度）。 */
+    val importState = PlaylistImportState()
 }
 
 /** 发现：沉浸焦点收藏卡 + 两行整体横向推荐网格 + 我的歌单岛屿分组。 */
@@ -859,6 +867,38 @@ internal fun DiscoverScreen(
             }
         }
 
+        DiscoverPage.ImportPlaylist -> {
+            Box(Modifier.fillMaxSize()) {
+                PlaylistImportScreen(
+                    importState = state.importState,
+                    client = client,
+                    scope = scope,
+                    existingPlaylists = state.playlists,
+                    bottomInset = bottomInset,
+                    onBack = { state.page = DiscoverPage.Root },
+                    onToast = { msg -> state.status = msg },
+                    onRefreshPlaylists = {
+                        state.tracksCache.clear()
+                        refreshMyPlaylistsQuietly()
+                    },
+                    onOpenImportedPlaylist = { playlist ->
+                        state.tracksCache.remove(playlist.id)
+                        if (state.playlists.none { it.id == playlist.id }) {
+                            state.playlists = listOf(playlist) + state.playlists
+                        }
+                        refreshMyPlaylistsQuietly()
+                        openPlaylist(playlist)
+                    },
+                )
+                FloatingStatusPill(
+                    message = state.status,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = bottomInset + 8.dp),
+                )
+            }
+        }
+
         DiscoverPage.Root -> {
             val likedPlaylist = remember(state.playlists) {
                 state.playlists.firstOrNull { it.name.contains("我喜欢的音乐") }
@@ -912,6 +952,17 @@ internal fun DiscoverScreen(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         contentPadding = PaddingValues(top = 6.dp, bottom = bottomInset),
                     ) {
+                        if (state.importState.hasBanner) {
+                            item(key = "import-banner") {
+                                ImportProgressBanner(
+                                    importState = state.importState,
+                                    onOpen = { state.page = DiscoverPage.ImportPlaylist },
+                                    onDismiss = { state.importState.reset() },
+                                )
+                                Spacer(Modifier.height(12.dp))
+                            }
+                        }
+
                         // 1. 「我喜欢的音乐」专属焦点大卡片 + 「本地已下载」入口
                         if (likedPlaylist != null) {
                             item(key = "liked-hero") {
@@ -1018,14 +1069,54 @@ internal fun DiscoverScreen(
                             }
                         }
 
-                        // 3. 我的歌单（支持新建歌单 + 其余自建/收藏歌单收拢进岛屿卡片）
+                        // 3. 我的歌单（支持新建歌单、导入歌单 + 其余自建/收藏歌单收拢进岛屿卡片）
                         if (state.playlistsLoaded || !state.playlistsBusy) {
                             item(key = "my-playlists-header") {
-                                SectionLabel(
-                                    title = "我的歌单",
-                                    subtitle = "+ 新建歌单",
-                                    onSubtitleClick = { showCreatePlaylistDialog = true },
-                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "我的歌单",
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                            letterSpacing = 0.4.sp,
+                                        ),
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = if (state.importState.isRunning) "导入中…" else "导入歌单",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    state.page = DiscoverPage.ImportPlaylist
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                        Text(
+                                            text = "+ 新建歌单",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { showCreatePlaylistDialog = true }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
                             }
                             if (otherPlaylists.isEmpty()) {
                                 item(key = "my-playlists-empty") {
@@ -1104,6 +1195,10 @@ internal fun DiscoverScreen(
             busy = playlistMutating,
             onDismiss = { showCreatePlaylistDialog = false },
             onConfirm = { name, isPrivate -> handleCreatePlaylist(name, isPrivate) },
+            onOpenImport = {
+                showCreatePlaylistDialog = false
+                state.page = DiscoverPage.ImportPlaylist
+            },
         )
     }
     editingPlaylist?.let { target ->
@@ -1460,5 +1555,137 @@ internal fun LikedIcon(size: Dp = 48.dp) {
             tint = Color(0xFFE53935),
             modifier = Modifier.size(size * 0.48f),
         )
+    }
+}
+
+@Composable
+private fun ImportProgressBanner(
+    importState: PlaylistImportState,
+    onOpen: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val title = importState.suggestedTitle.ifBlank {
+        importState.resultPlaylistName.ifBlank { "外部歌单" }
+    }
+    val statusText: String
+    val actionLabel: String
+    val progressFraction: Float?
+
+    when {
+        importState.parsing -> {
+            statusText = "正在解析歌单《$title》…"
+            actionLabel = "查看"
+            progressFraction = null
+        }
+        importState.matchingRunning -> {
+            val total = importState.items.size.coerceAtLeast(1)
+            statusText = "正在后台匹配《$title》 (${importState.matchedCount}/$total)"
+            actionLabel = "查看"
+            progressFraction = (importState.matchedCount.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+        }
+        importState.committing -> {
+            val totalBatches = importState.commitTotalBatches.coerceAtLeast(1)
+            statusText = "正在后台写入《$title》 (第 ${importState.commitDoneBatches}/$totalBatches 批)"
+            actionLabel = "查看"
+            progressFraction = (importState.commitDoneBatches.toFloat() / totalBatches.toFloat()).coerceIn(0f, 1f)
+        }
+        importState.step == PlaylistImportStep.Result -> {
+            statusText = "《${importState.resultPlaylistName}》已导入 ${importState.resultImportedCount} 首"
+            actionLabel = "去查看"
+            progressFraction = null
+        }
+        else -> {
+            val exactCount = importState.items.count { it.tier == "exact" }
+            val fuzzyCount = importState.items.count { it.tier == "fuzzy" }
+            statusText = "《$title》匹配完成：精准 $exactCount · 需核对 $fuzzyCount"
+            actionLabel = "去确认"
+            progressFraction = null
+        }
+    }
+
+    IslandCard(
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+        onClick = onOpen,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(primary.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (importState.isRunning) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Filled.Check,
+                            contentDescription = null,
+                            tint = primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                Column(Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                    Text(
+                        text = if (importState.isRunning) "歌单后台导入进行中" else "歌单导入待处理",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = primary,
+                    )
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = actionLabel,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = primary,
+                )
+                if (!importState.isRunning) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(28.dp).padding(start = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "关闭提示",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+            if (importState.isRunning) {
+                Spacer(Modifier.height(8.dp))
+                if (progressFraction != null) {
+                    LinearProgressIndicator(
+                        progress = { progressFraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp)),
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp)),
+                    )
+                }
+            }
+        }
     }
 }

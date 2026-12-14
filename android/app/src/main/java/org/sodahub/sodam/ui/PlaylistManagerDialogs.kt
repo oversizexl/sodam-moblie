@@ -65,6 +65,7 @@ internal fun CreateOrEditPlaylistDialog(
     onDismiss: () -> Unit,
     onConfirm: (name: String, isPrivate: Boolean) -> Unit,
     onDelete: (() -> Unit)? = null,
+    onOpenImport: (() -> Unit)? = null,
 ) {
     var name by remember(editingPlaylist?.id) { mutableStateOf(editingPlaylist?.name.orEmpty()) }
     var isPrivate by remember(editingPlaylist?.id) {
@@ -128,6 +129,20 @@ internal fun CreateOrEditPlaylistDialog(
                         onCheckedChange = { isPrivate = it },
                         enabled = !busy,
                     )
+                }
+
+                if (editingPlaylist == null && onOpenImport != null) {
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                    )
+                    OutlinedButton(
+                        onClick = onOpenImport,
+                        enabled = !busy,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("导入外部歌单（网易云 / QQ / 文本）")
+                    }
                 }
 
                 if (editingPlaylist != null && onDelete != null) {
