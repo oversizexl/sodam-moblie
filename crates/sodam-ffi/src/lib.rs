@@ -28,6 +28,9 @@ use sodam_core::config::{
     DEFAULT_SIGNER_URL,
 };
 use sodam_core::models::{sanitize_lyric_lines, SanitizableLyricLine};
+use sodam_core::playlist_import::{
+    parse_import_input, score_import_candidate, strip_bracket_suffixes, ImportMatchTier,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -241,6 +244,30 @@ pub struct SearchResults {
 pub struct SearchResultsPage {
     pub results: SearchResults,
     pub has_more: bool,
+}
+
+/// 外部导入歌单里的单首源曲目。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ImportedSourceTrack {
+    pub title: String,
+    pub artists: Vec<String>,
+    pub duration_ms: i64,
+}
+
+/// 解析外部歌单输入后得到的源清单。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ImportedPlaylistSource {
+    pub source_name: String,
+    pub playlist_title: String,
+    pub tracks: Vec<ImportedSourceTrack>,
+}
+
+/// 单首外部曲目在汽水曲库中的匹配结果（`tier` = `"exact"` / `"fuzzy"` / `"none"`）。
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ImportTrackMatch {
+    pub tier: String,
+    pub best: Option<Track>,
+    pub candidates: Vec<Track>,
 }
 
 /// 搜索实时联想条目（来自官方 `/luna/pc/sug`）。
@@ -1322,6 +1349,88 @@ impl SodaClient {
         let media = self.media_refs_for_track_ids(&track_ids);
         let resp = self.soda.sort_playlist_media(&playlist_id, &media)?;
         ensure_playlist_write_ok(&resp)
+    }
+
+    /// 解析外部歌单链接、分享文案或纯文本曲目清单。
+    pub fn parse_playlist_import_input(
+        &self,
+        raw_input: String,
+    ) -> Result<ImportedPlaylistSource, SodaError> {
+        let parsed = parse_import_input(&raw_input).map_err(|err| SodaError::Network {
+            reason: err.to_string(),
+        })?;
+        Ok(ImportedPlaylistSource {
+            source_name: parsed.source_name,
+            playlist_title: parsed.playlist_title,
+            tracks: parsed
+                .tracks
+                .into_iter()
+                .map(|track| ImportedSourceTrack {
+                    title: track.title,
+                    artists: track.artists,
+                    duration_ms: track.duration_ms,
+                })
+                .collect(),
+        })
+    }
+
+    /// 为单首外部曲目检索并评估汽水曲库候选（同时缓存候选的 MediaRef 供建单写入）。
+    pub fn match_imported_track(
+        &self,
+        title: String,
+        artists: Vec<String>,
+        duration_ms: i64,
+    ) -> Result<ImportTrackMatch, SodaError> {
+        let trimmed_title = title.trim().to_string();
+        if trimmed_title.is_empty() {
+            return Ok(ImportTrackMatch {
+                tier: ImportMatchTier::None.as_str().to_string(),
+                best: None,
+                candidates: Vec::new(),
+            });
+        }
+        let first_artist = artists
+            .first()
+            .map(String::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let primary_query = if first_artist.is_empty() {
+            trimmed_title.clone()
+        } else {
+            format!("{trimmed_title} {first_artist}")
+        };
+
+        let first_page = self.search_all_page(primary_query.clone(), 1)?;
+        let mut pool = first_page.results.tracks;
+        let initial = rank_import_candidates(&trimmed_title, &artists, duration_ms, pool.clone());
+
+        if initial.tier != ImportMatchTier::Exact.as_str() {
+            let bare_title = strip_bracket_suffixes(&trimmed_title).trim().to_string();
+            let fallback_query = if bare_title.is_empty() {
+                trimmed_title.clone()
+            } else {
+                bare_title
+            };
+            if fallback_query != primary_query {
+                if let Ok(extra_page) = self.search_all_page(fallback_query, 1) {
+                    let mut seen_ids: HashSet<String> =
+                        pool.iter().map(|track| track.id.clone()).collect();
+                    for track in extra_page.results.tracks {
+                        if seen_ids.insert(track.id.clone()) {
+                            pool.push(track);
+                        }
+                    }
+                    return Ok(rank_import_candidates(
+                        &trimmed_title,
+                        &artists,
+                        duration_ms,
+                        pool,
+                    ));
+                }
+            }
+        }
+
+        Ok(initial)
     }
 
     /// 读取账号云端最近播放曲目（首页/单页快捷入口）。
@@ -2610,6 +2719,52 @@ fn describe_recently_played_shape(value: &serde_json::Value, songs: &[Song]) -> 
     out
 }
 
+fn rank_import_candidates(
+    title: &str,
+    artists: &[String],
+    duration_ms: i64,
+    candidates: Vec<Track>,
+) -> ImportTrackMatch {
+    let mut scored: Vec<(ImportMatchTier, i32, usize, Track)> = candidates
+        .into_iter()
+        .enumerate()
+        .map(|(idx, cand)| {
+            let (tier, score) = score_import_candidate(
+                title,
+                artists,
+                duration_ms,
+                &cand.name,
+                &cand.artist,
+                cand.duration,
+            );
+            (tier, score, idx, cand)
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+
+    let top_tier = scored
+        .first()
+        .map(|(tier, _, _, _)| *tier)
+        .unwrap_or(ImportMatchTier::None);
+    let best = if top_tier == ImportMatchTier::None {
+        None
+    } else {
+        scored.first().map(|(_, _, _, track)| track.clone())
+    };
+    let top_candidates = scored
+        .into_iter()
+        .take(6)
+        .map(|(_, _, _, track)| track)
+        .collect();
+
+    ImportTrackMatch {
+        tier: top_tier.as_str().to_string(),
+        best,
+        candidates: top_candidates,
+    }
+}
+
 fn parse_music_wall_stats(value: &serde_json::Value) -> MusicWallStats {
     let block = value
         .get("listen_duration")
@@ -3163,5 +3318,30 @@ mod tests {
         assert_eq!(parsed[0].name, "歌单A");
         assert_eq!(parsed[1].id, "303");
         assert_eq!(parsed[1].name, "歌单B");
+    }
+
+    #[test]
+    fn rank_import_candidates_picks_exact_over_cover_version() {
+        let make_track = |id: &str, name: &str, artist: &str, dur: i64| Track {
+            id: id.to_string(),
+            name: name.to_string(),
+            artist: artist.to_string(),
+            album: String::new(),
+            duration: dur,
+            cover: String::new(),
+            vip: false,
+        };
+        let ranked = rank_import_candidates(
+            "Watersong",
+            &["David Arkenstone".to_string()],
+            245_000,
+            vec![
+                make_track("cover-1", "Watersong", "Other Cover", 245),
+                make_track("orig-1", "Watersong", "David Arkenstone", 246),
+            ],
+        );
+        assert_eq!(ranked.tier, "exact");
+        assert_eq!(ranked.best.as_ref().map(|t| t.id.as_str()), Some("orig-1"));
+        assert_eq!(ranked.candidates.len(), 2);
     }
 }
